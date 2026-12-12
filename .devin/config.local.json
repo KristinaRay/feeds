@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "permissions": {
+    "allow": [
+      "Exec(git)",
+      "Exec(npm)",
+      "Exec(pnpm)",
+      "Exec(npx)",
+      "Exec(node)",
+      "Exec(python)",
+      "Exec(pip)",
+      "Exec(ls)",
+      "Exec(cat)",
+      "Exec(grep)"
+    ]
+  }
+}
