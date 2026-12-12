@@ -26,6 +26,7 @@ from app.pipeline.query_resolver import resolve_query
 from app.pipeline.summarize import (
     answer_question_extractive,
     apply_ai_summary,
+    attach_tiktok_thumbnails,
     build_combined_results,
     build_summary,
     extract_presentation,
@@ -202,6 +203,11 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                     place = place_res
 
             sources = _dedupe_sources(sources)
+            await attach_tiktok_thumbnails(
+                client,
+                sources,
+                timeout=settings.request_timeout_sec,
+            )
 
             question = (req.question or "").strip() or None
             snippet_texts = [s.snippet or s.title for s in sources]

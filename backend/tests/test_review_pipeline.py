@@ -24,6 +24,7 @@ from app.pipeline.summarize import (
     filter_video_sources,
     parse_oriane_video_results,
     parse_tavily_results,
+    tiktok_cover_from_html,
 )
 
 
@@ -251,6 +252,58 @@ def test_parse_oriane_video_results():
     assert rows[0].url and "youtube.com" in rows[0].url
 
 
+def test_parse_oriane_video_results_keeps_instagram_and_tiktok_thumbnails():
+    payload = {
+        "data": {
+            "results": [
+                {
+                    "id": "cnt_tiktok",
+                    "platform": "tiktok",
+                    "platformId": "7660477531518291208",
+                    "profileHandle": "travelask.world",
+                    "caption": "Harbor walkthrough",
+                    "format": "video",
+                    "thumbnailMediaUrl": (
+                        "https://social-catalog-static.oriane.xyz/"
+                        "oriane-contents/tiktok/7660477531518291208/thumbnail.webp"
+                    ),
+                },
+                {
+                    "id": "cnt_instagram",
+                    "platform": "instagram",
+                    "platformId": "Dcf8vmOtkIQ",
+                    "profileHandle": "creator",
+                    "caption": "Stay recap",
+                    "format": "video",
+                    "thumbnailMediaUrl": (
+                        "https://social-catalog-static.oriane.xyz/"
+                        "oriane-contents/instagram/Dcf8vmOtkIQ/thumbnail.webp"
+                    ),
+                },
+                {
+                    "id": "cnt_bad_thumb",
+                    "platform": "instagram",
+                    "platformId": "badthumb",
+                    "profileHandle": "creator",
+                    "caption": "No usable cover",
+                    "format": "video",
+                    "thumbnailMediaUrl": "javascript:alert(1)",
+                },
+            ]
+        }
+    }
+    rows = parse_oriane_video_results(payload, limit=5)
+    assert rows[0].thumbnail_url == (
+        "https://social-catalog-static.oriane.xyz/"
+        "oriane-contents/tiktok/7660477531518291208/thumbnail.webp"
+    )
+    assert rows[1].thumbnail_url == (
+        "https://social-catalog-static.oriane.xyz/"
+        "oriane-contents/instagram/Dcf8vmOtkIQ/thumbnail.webp"
+    )
+    assert rows[2].thumbnail_url is None
+
+
 def test_filter_video_sources():
     sources = parse_tavily_results(
         {
@@ -301,6 +354,40 @@ def test_build_combined_results_table():
     assert rows[0].provider == "tavily"
     assert rows[1].provider == "oriane" and rows[1].kind == "video"
     assert rows[2].provider == "oriane" and rows[2].kind == "metadata"
+
+
+def test_tiktok_cover_from_html_decodes_escaped_cover_url():
+    html = (
+        '{"id":"7436139740006747438","video":{"cover":'
+        '"https:\\u002F\\u002Fp16.tiktokcdn.com\\u002Fcover.jpeg"}}'
+    )
+    assert tiktok_cover_from_html(html) == "https://p16.tiktokcdn.com/cover.jpeg"
+    assert tiktok_cover_from_html("<html></html>") is None
+
+
+def test_build_combined_results_keeps_video_thumbnails():
+    oriane_video = parse_oriane_video_results(
+        {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_tiktok",
+                        "platform": "tiktok",
+                        "platformId": "999",
+                        "profileHandle": "@creator",
+                        "caption": "clip",
+                        "format": "video",
+                        "thumbnailMediaUrl": "https://cdn.example.com/tiktok/999.webp",
+                    }
+                ]
+            }
+        },
+        limit=1,
+    )
+    rows = build_combined_results(oriane_video, None)
+    assert len(rows) == 1
+    assert rows[0].kind == "video"
+    assert rows[0].thumbnail_url == "https://cdn.example.com/tiktok/999.webp"
 
 
 class _FakeNebiusResponse:

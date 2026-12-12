@@ -1,5 +1,10 @@
+import asyncio
+import json
+import logging
 import re
 from typing import Any
+
+import httpx
 
 from app.api.schemas import (
     CombinedResultRow,
@@ -16,6 +21,11 @@ _POS = ("great", "love", "excellent", "amazing", "recommend", "friendly", "clean
 _NEG = ("bad", "terrible", "awful", "slow", "rude", "dirty", "scam", "avoid", "poor")
 _PRICE_RE = re.compile(r"(?:from\s+)?\$[\d,]+(?:\.\d{2})?(?:\s*/\s*\w+)?", re.I)
 _CONDITION_HINTS = ("cancellation", "refund", "terms", "fee", "deposit", "policy", "minimum")
+logger = logging.getLogger(__name__)
+_TIKTOK_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 
 
 def score_text(text: str) -> float:
@@ -175,6 +185,66 @@ def filter_video_sources(sources: list[ReviewSource]) -> list[ReviewSource]:
     return [s for s in sources if s.kind == "video"]
 
 
+_TIKTOK_COVER_RE = re.compile(r'"cover"\s*:\s*"(https:[^"]+)"')
+
+
+def tiktok_cover_from_html(html: str) -> str | None:
+    match = _TIKTOK_COVER_RE.search(html or "")
+    if not match:
+        return None
+    raw = match.group(1)
+    try:
+        decoded = json.loads(f'"{raw}"')
+    except json.JSONDecodeError:
+        decoded = raw.replace("\\u002F", "/").replace("\\/", "/")
+    return _http_thumbnail_url(decoded)
+
+
+def _http_thumbnail_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if url.startswith("https://") or url.startswith("http://"):
+        return url
+    return None
+
+
+async def attach_tiktok_thumbnails(
+    client: httpx.AsyncClient,
+    sources: list[ReviewSource],
+    *,
+    timeout: float = 8.0,
+) -> None:
+    targets = [
+        src
+        for src in sources
+        if src.kind == "video"
+        and not src.thumbnail_url
+        and src.url
+        and "tiktok.com" in src.url.lower()
+    ]
+    if not targets:
+        return
+
+    async def fill(src: ReviewSource) -> None:
+        try:
+            resp = await client.get(
+                src.url or "",
+                headers={"User-Agent": _TIKTOK_UA, "Accept": "text/html"},
+                timeout=timeout,
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            src.thumbnail_url = tiktok_cover_from_html(resp.text)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "tiktok_thumbnail_failed",
+                extra={"extra_fields": {"error": str(exc), "url": (src.url or "")[:120]}},
+            )
+
+    await asyncio.gather(*(fill(src) for src in targets))
+
+
 def parse_oriane_video_results(
     payload: dict[str, Any],
     *,
@@ -198,6 +268,9 @@ def parse_oriane_video_results(
         platform_id = str(row.get("platformId") or "")
         url = content_permalink(platform, platform_id, handle=handle)
         score = score_text(f"{title} {caption or ''}")
+        thumbnail_url = _http_thumbnail_url(
+            row.get("thumbnailMediaUrl") or row.get("thumbnail_url")
+        )
         out.append(
             ReviewSource(
                 id=f"oriane-{content_id}",
@@ -207,6 +280,7 @@ def parse_oriane_video_results(
                 snippet=caption,
                 sentiment_score=score,
                 provider="oriane",
+                thumbnail_url=thumbnail_url,
             )
         )
     return out
@@ -290,6 +364,7 @@ def build_combined_results(
                 detail=src.snippet,
                 url=src.url,
                 sentiment_score=src.sentiment_score,
+                thumbnail_url=src.thumbnail_url,
             )
         )
     for item in oriane_items or []:

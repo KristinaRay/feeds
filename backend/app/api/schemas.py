@@ -101,6 +101,7 @@ class ReviewSource(BaseModel):
     snippet: str | None = None
     sentiment_score: float = 0.0
     provider: str = "tavily"
+    thumbnail_url: str | None = None
 
 
 class ReviewQuote(BaseModel):
@@ -137,6 +138,7 @@ class CombinedResultRow(BaseModel):
     url: str | None = None
     tags: list[str] = Field(default_factory=list)
     sentiment_score: float | None = None
+    thumbnail_url: str | None = None
 
 
 class ReviewSummary(BaseModel):

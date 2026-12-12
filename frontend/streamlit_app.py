@@ -618,6 +618,15 @@ def source_host(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+def http_image_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if url.startswith("https://") or url.startswith("http://"):
+        return url
+    return None
+
+
 def youtube_thumb(url: str) -> str | None:
     if not url:
         return None
@@ -670,9 +679,11 @@ def render_combined_card(row: dict, idx: int) -> None:
     host = source_host(url)
     detail = clean_snippet(row.get("detail") or "")
     tags = row.get("tags") or []
-    thumb = youtube_thumb(url) if kind == "video" else None
+    thumb = http_image_url(row.get("thumbnail_url"))
+    if not thumb and kind == "video":
+        thumb = youtube_thumb(url)
 
-    with st.container(border=True):
+    with st.container(border=True, height="stretch"):
         badges = []
         if provider in PROVIDER_STYLE:
             badges.append(chip(*PROVIDER_STYLE[provider]))
@@ -688,7 +699,15 @@ def render_combined_card(row: dict, idx: int) -> None:
         st.markdown("".join(badges), unsafe_allow_html=True)
 
         if thumb:
-            st.image(thumb, use_container_width=True)
+            safe_thumb = escape(thumb, quote=True)
+            st.markdown(
+                f'<div style="width:100%;aspect-ratio:16/9;overflow:hidden;'
+                f'border-radius:10px;background:#f1f5f9;margin:2px 0 8px">'
+                f'<img src="{safe_thumb}" alt="" '
+                f'style="width:100%;height:100%;object-fit:cover;display:block">'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
 
         st.markdown(
             f'<div style="font-size:16px;font-weight:650;line-height:1.35;'
@@ -764,10 +783,11 @@ if combined:
     else:
         show_all = st.session_state.get("show_all_combined", False)
         visible_rows = filtered if show_all else filtered[:6]
-        left, right = st.columns(2)
-        for idx, row in enumerate(visible_rows):
-            with left if idx % 2 == 0 else right:
-                render_combined_card(row, idx)
+        for start in range(0, len(visible_rows), 2):
+            cols = st.columns(2, gap="medium")
+            for offset, row in enumerate(visible_rows[start : start + 2]):
+                with cols[offset]:
+                    render_combined_card(row, start + offset)
         remaining = len(filtered) - len(visible_rows)
         if remaining > 0:
             if st.button(f"More results ({remaining})"):
