@@ -6,24 +6,32 @@ from app.api.schemas import Category, ContentItem, InputMode, ReviewFlowRequest
 from app.clients.gmaps import maps_search_url, maps_static_preview_url, parse_place
 from app.clients.nebius import (
     answer_question,
+    classify_category,
     describe_image,
+    parse_category_choice,
     parse_review_summary,
     parse_vision_label,
     summarize_reviews,
 )
 from app.clients.oriane import build_contents_search_body, content_permalink
-from app.clients.tavily import classify_url
+from app.clients.tavily import build_search_payload, classify_url
 from app.config import Settings
-from app.pipeline.query_resolver import label_from_url, resolve_query
+from app.pipeline.query_resolver import classification_text, label_from_url, resolve_query
 from app.pipeline.review_orchestrator import run_review_flow
 from app.pipeline.summarize import (
     answer_question_extractive,
     apply_ai_summary,
+    best_content_image,
     build_combined_results,
     build_summary,
+    evidence_lines,
+    extract_presentation,
     filter_video_sources,
     parse_oriane_video_results,
+    parse_social_reach,
     parse_tavily_results,
+    rank_sources,
+    source_evidence,
     tiktok_cover_from_html,
 )
 
@@ -102,6 +110,20 @@ def test_resolve_url_query():
     assert resolved.image_query_inferred is False
 
 
+def test_resolve_news_category_searches_facts():
+    req = ReviewFlowRequest(
+        category=Category.news,
+        input_mode=InputMode.text,
+        text="City budget claim",
+    )
+    resolved = resolve_query(req)
+    query = resolved.general_query.lower()
+    assert "city budget claim" in query
+    assert "news" in query
+    assert "facts" in query
+    assert resolved.image_query_inferred is False
+
+
 def test_resolve_new_categories():
     for et in (Category.movie, Category.course, Category.app):
         req = ReviewFlowRequest(
@@ -111,6 +133,61 @@ def test_resolve_new_categories():
         )
         resolved = resolve_query(req)
         assert f"{et.value} reviews" in resolved.general_query
+
+
+def test_request_allows_missing_category():
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Dune")
+    assert req.category is None
+
+
+def test_resolve_without_category_searches_query_itself():
+    req = ReviewFlowRequest(
+        input_mode=InputMode.text,
+        text="Dune",
+        question="Is it worth it?",
+    )
+    resolved = resolve_query(req)
+    assert resolved.general_query == "Dune Is it worth it?"
+    assert "hotel reviews" not in resolved.general_query
+    assert "movie reviews" not in resolved.general_query
+    assert resolved.video_query == "Dune video youtube"
+
+
+def test_resolve_without_category_keeps_image_hint():
+    req = ReviewFlowRequest(
+        input_mode=InputMode.image,
+        image_base64=base64.b64encode(b"fake").decode(),
+        text_hint="Dune: Part Two",
+    )
+    resolved = resolve_query(req)
+    assert resolved.general_query == "Dune: Part Two"
+    assert resolved.image_query_inferred is False
+
+
+def test_classification_text_includes_question_and_hint():
+    req = ReviewFlowRequest(
+        input_mode=InputMode.image,
+        image_base64=base64.b64encode(b"fake").decode(),
+        text_hint="Dune",
+        question="Is it better than the first film?",
+    )
+    text = classification_text(req, vision_label="Desert poster")
+    assert "Desert poster" in text
+    assert "Dune" in text
+    assert "Is it better than the first film?" in text
+
+
+def test_parse_category_choice():
+    assert parse_category_choice('{"category": "hotel"}') == Category.hotel
+    assert parse_category_choice('{"categories": ["hotel"]}') == Category.hotel
+    assert parse_category_choice('{"categories": ["book", "movie", "hotel"]}') is None
+    assert parse_category_choice('{"category": "movie", "ambiguous": true}') is None
+    assert parse_category_choice('{"category": "movie", "ambiguous": false}') == Category.movie
+    assert parse_category_choice('{"category": "news / facts"}') == Category.news
+    assert parse_category_choice('{"category": "multiple"}') is None
+    assert parse_category_choice('{"category": "unknown"}') is None
+    assert parse_category_choice("movie") == Category.movie
+    assert parse_category_choice("") is None
 
 
 def test_resolve_query_with_question():
@@ -461,6 +538,70 @@ async def test_answer_question_disables_research_model_thinking():
 
 
 @pytest.mark.asyncio
+async def test_classify_category_prompt_lists_categories_and_multiple():
+    client = _RecordingNebiusClient('{"category": "hotel"}')
+    chosen = await classify_category(
+        _research_settings(),
+        client,
+        query="Harbor Quay Inn\nQuestion: Is it good for kids?",
+    )
+    assert chosen == Category.hotel
+    payload = client.payloads[0]
+    content = payload["messages"][0]["content"]
+    text = content if isinstance(content, str) else content[0]["text"]
+    assert "Harbor Quay Inn" in text
+    assert "ambiguous" in text
+    assert "hotel" in text
+    assert "movie" in text
+    assert "more than one kind" in text
+    assert payload["reasoning_effort"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_missing_category_uses_inferred_hotel(unconfigured_settings: Settings, monkeypatch):
+    async def fake_classify(*args, **kwargs):
+        return Category.hotel
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.nebius.classify_category", fake_classify)
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Harbor Quay Inn")
+    result = await run_review_flow(unconfigured_settings, req)
+    assert result.category == Category.hotel
+    assert result.place is not None
+
+
+@pytest.mark.asyncio
+async def test_missing_category_stays_open_when_several_fit(
+    unconfigured_settings: Settings, monkeypatch
+):
+    async def fake_classify(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.nebius.classify_category", fake_classify)
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Dune")
+    result = await run_review_flow(unconfigured_settings, req)
+    assert result.category is None
+    assert result.place is None
+    assert result.query_label == "Dune"
+
+
+@pytest.mark.asyncio
+async def test_explicit_category_skips_classification(
+    unconfigured_settings: Settings, monkeypatch
+):
+    async def fake_classify(*args, **kwargs):
+        raise AssertionError("classification should not run when category is supplied")
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.nebius.classify_category", fake_classify)
+    req = ReviewFlowRequest(
+        category=Category.movie,
+        input_mode=InputMode.text,
+        text="Dune",
+    )
+    result = await run_review_flow(unconfigured_settings, req)
+    assert result.category == Category.movie
+
+
+@pytest.mark.asyncio
 async def test_describe_image_keeps_default_thinking_behavior():
     client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
     label = await describe_image(
@@ -513,6 +654,24 @@ def test_apply_ai_summary_marks_generated():
     assert "AI synthesis" in merged.overall_review
 
 
+def test_build_summary_without_sources_does_not_invent_feedback():
+    summary = build_summary(
+        label="are there aliens on Alpha Centaur?",
+        category="news",
+        tavily_general=None,
+        tavily_video=None,
+        sources=[],
+    )
+    assert summary.overall_sentiment == "neutral"
+    assert summary.pros == []
+    assert summary.cons == []
+    assert summary.themes == []
+    assert summary.ai_generated is False
+    assert "No review sources were found" in summary.overall_review
+    assert "friendly staff" not in summary.overall_review.lower()
+    assert "Mixed feedback" not in " ".join(summary.cons)
+
+
 def test_build_summary_from_fake_tavily():
     sources = parse_tavily_results(
         {
@@ -534,6 +693,68 @@ def test_build_summary_from_fake_tavily():
 
 
 @pytest.mark.asyncio
+async def test_review_flow_does_not_use_or_report_mobbin(unconfigured_settings: Settings):
+    req = ReviewFlowRequest(
+        category=Category.product,
+        input_mode=InputMode.text,
+        text="Aurora Lamp",
+    )
+    result = await run_review_flow(unconfigured_settings, req)
+    assert "mobbin" not in result.degraded_sources
+    assert result.reference.source != "mobbin"
+    dumped = result.model_dump()
+    assert "mobbin" not in str(dumped).lower()
+
+
+@pytest.mark.asyncio
+async def test_oriane_videos_keep_source_available_when_metadata_fetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = Settings(
+        oriane_api_base_url="https://oriane.test",
+        oriane_api_key="test",
+        tavily_api_key=None,
+        nebius_api_key=None,
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+    )
+
+    async def fail_metadata(*_a, **_k):
+        raise RuntimeError("oriane metadata unavailable")
+
+    async def fake_videos(*_a, **_k):
+        return {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_ok",
+                        "platform": "youtube",
+                        "platformId": "abc123xyz",
+                        "profileHandle": "reviewer",
+                        "title": "Moon claim review",
+                        "caption": "No evidence of aliens on the Moon.",
+                        "format": "video",
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.oriane.fetch_content", fail_metadata)
+    monkeypatch.setattr("app.pipeline.review_orchestrator.oriane.search_videos", fake_videos)
+
+    req = ReviewFlowRequest(
+        category=Category.news,
+        input_mode=InputMode.text,
+        text="are there aliens on the Moon?",
+    )
+    result = await run_review_flow(settings, req)
+    assert "oriane" not in result.degraded_sources
+    assert "oriane_videos" not in result.degraded_sources
+    assert any(src.provider == "oriane" for src in result.sources)
+    assert "mobbin" not in result.degraded_sources
+
+
+@pytest.mark.asyncio
 async def test_review_flow_fixture_mode(unconfigured_settings: Settings):
     settings = unconfigured_settings
     req = ReviewFlowRequest(
@@ -545,10 +766,19 @@ async def test_review_flow_fixture_mode(unconfigured_settings: Settings):
     assert result.summary.headline
     assert result.degraded is True
     assert "tavily" in result.degraded_sources
-    assert len(result.sources) >= 1
-    assert result.presentation.pricing
-    assert len(result.links) >= 1
+    assert result.sources == []
+    assert result.presentation.pricing is None
+    assert result.presentation.conditions is None
+    assert result.summary.top_positive == []
+    assert result.summary.top_negative == []
+    assert result.links == []
     assert result.place is None
+    assert result.summary.overall_sentiment == "neutral"
+    assert result.summary.pros == []
+    assert result.summary.cons == []
+    assert result.summary.ai_generated is False
+    assert "No review sources were found" in result.summary.overall_review
+    assert "friendly staff" not in result.summary.overall_review.lower()
 
 
 @pytest.mark.asyncio
@@ -563,3 +793,393 @@ async def test_review_flow_place_link_no_key(unconfigured_settings: Settings):
     assert result.place.maps_url and "google.com/maps" in result.place.maps_url
     assert result.place.embed_url is None
     assert "gmaps" not in result.degraded_sources
+
+
+class _RecordingTavilyClient:
+    def __init__(self) -> None:
+        self.timeouts: list[object] = []
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        self.timeouts.append(timeout)
+
+        class _Resp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"results": [], "answer": ""}
+
+        return _Resp()
+
+
+@pytest.mark.asyncio
+async def test_tavily_search_waits_long_enough_for_news_results():
+    from app.clients.tavily import search
+
+    client = _RecordingTavilyClient()
+    settings = Settings(
+        tavily_api_key="test-key",
+        request_timeout_sec=8.0,
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+    )
+    await search(
+        settings,
+        client,
+        query="are there aliens on Alpha Centaur? news facts",
+        max_results=5,
+        topic="news",
+    )
+    assert client.timeouts
+    assert float(client.timeouts[0]) >= 20
+
+
+def test_tavily_search_payload_requests_public_metadata():
+    payload = build_search_payload("Dune reviews", max_results=5, api_key="test-key")
+    assert payload["include_images"] is True
+    assert payload["include_image_descriptions"] is True
+    assert payload["include_favicon"] is True
+    assert payload["include_published_date"] is True
+    assert payload["include_raw_content"] is False
+    assert payload["max_results"] == 5
+
+
+def test_best_content_image_skips_icons():
+    url = best_content_image(
+        [
+            {"url": "https://cdn.example.com/favicon.ico", "score": 9},
+            {"url": "https://cdn.example.com/logo.svg", "score": 8},
+            {"url": "https://images.example.com/poster.jpg", "score": 2},
+        ]
+    )
+    assert url == "https://images.example.com/poster.jpg"
+    assert best_content_image(["javascript:alert(1)"]) is None
+
+
+def test_parse_tavily_results_keeps_relevance_date_and_image():
+    sources = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Dune: Part Two | Rotten Tomatoes",
+                    "url": "https://www.rottentomatoes.com/m/dune_part_two",
+                    "content": "Critics praise the sequel.",
+                    "score": 0.84,
+                    "published_date": "Fri, 16 Feb 2024 00:00:00 GMT",
+                    "favicon": "https://www.rottentomatoes.com/favicon.ico",
+                    "images": [
+                        {"url": "https://www.rottentomatoes.com/icon.svg", "score": 3},
+                        {
+                            "url": "https://images.example.com/dune-poster.jpg",
+                            "description": "Desert poster",
+                            "score": 1,
+                        },
+                    ],
+                }
+            ]
+        },
+        tag="gen",
+    )
+    assert len(sources) == 1
+    src = sources[0]
+    assert src.relevance_score == 0.84
+    assert src.published_at == "Fri, 16 Feb 2024 00:00:00 GMT"
+    assert src.favicon_url == "https://www.rottentomatoes.com/favicon.ico"
+    assert src.image_url == "https://images.example.com/dune-poster.jpg"
+
+
+def test_parse_oriane_video_results_keeps_public_engagement_metadata():
+    rows = parse_oriane_video_results(
+        {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_meta",
+                        "platform": "youtube",
+                        "platformType": "video",
+                        "platformId": "abc123xyz",
+                        "profileHandle": "cinemawins",
+                        "profileDisplayName": "CinemaWins",
+                        "profileVerified": True,
+                        "profileFollowersCount": 2284000,
+                        "profilePictureUrl": "https://cdn.example.com/avatar.webp",
+                        "title": "Everything GREAT About Dune: Part Two!",
+                        "caption": "A glowing recap of the sequel.",
+                        "captionLanguage": "en",
+                        "publishedAt": "2026-12-11T00:00:00.000Z",
+                        "viewsCount": 361539,
+                        "likesCount": 7614,
+                        "commentsCount": 420,
+                        "sharesCount": 88,
+                        "interactionsCount": 8122,
+                        "engagementRatePerViews": 2.17,
+                        "commentsGlobalSentimentPolarity": 0.62,
+                        "commentsGlobalSentimentPolarityConfidence": 0.81,
+                        "hashtags": ["#dune", "dune2"],
+                        "thumbnailMediaUrl": "https://cdn.example.com/thumb.webp",
+                        "media": [
+                            {
+                                "type": "video",
+                                "duration": 2390,
+                                "transcript": (
+                                    "The sequel pays off the first film with more action."
+                                ),
+                            }
+                        ],
+                        "popularComments": [
+                            {
+                                "content": "@friend",
+                                "likesCount": 900,
+                            },
+                            {
+                                "content": "It is a significant step up from the first film.",
+                                "likesCount": 80,
+                            },
+                            {
+                                "content": "The sandworm ride is the highlight.",
+                                "likesCount": 12,
+                            },
+                        ],
+                        "profileEmails": ["private@example.com"],
+                        "profileBio": "Do not surface this bio.",
+                    }
+                ]
+            }
+        },
+        limit=5,
+    )
+    src = rows[0]
+    assert src.platform == "youtube"
+    assert src.author_name == "CinemaWins"
+    assert src.author_handle == "cinemawins"
+    assert src.author_verified is True
+    assert src.author_followers == 2284000
+    assert src.views_count == 361539
+    assert src.likes_count == 7614
+    assert src.comments_count == 420
+    assert src.duration_sec == 2390
+    assert src.hashtags == ["dune", "dune2"]
+    assert src.engagement_rate == 2.17
+    assert src.comment_sentiment == 0.62
+    assert src.transcript_excerpt and "more action" in src.transcript_excerpt
+    assert src.popular_comments == [
+        "It is a significant step up from the first film.",
+        "The sandworm ride is the highlight.",
+    ]
+    assert "private@example.com" not in (src.snippet or "")
+    assert "Do not surface" not in (src.snippet or "")
+
+
+def test_parse_social_reach_reads_aggregations():
+    reach = parse_social_reach(
+        {
+            "data": {
+                "aggregations": {
+                    "totalViewsCount": 171526776,
+                    "averageViewsCount": 128580.7,
+                    "totalLikesCount": 11043947,
+                    "totalInteractionsCount": 11714150,
+                    "averageEngagementRatePerViews": 4.81,
+                },
+                "results": [],
+            }
+        },
+        sources=[],
+    )
+    assert reach is not None
+    assert reach.total_views == 171526776
+    assert reach.total_likes == 11043947
+    assert reach.average_engagement == 4.81
+
+
+def test_rank_sources_prefers_relevance_engagement_and_label_match():
+    weak = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Unrelated travel notes",
+                    "url": "https://example.com/a",
+                    "content": "A quiet afternoon.",
+                    "score": 0.1,
+                }
+            ]
+        },
+        tag="a",
+    )[0]
+    strong = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Dune: Part Two review",
+                    "url": "https://example.com/b",
+                    "content": "Critics say the sequel is stronger.",
+                    "score": 0.9,
+                    "published_date": "Fri, 16 Feb 2024 00:00:00 GMT",
+                }
+            ]
+        },
+        tag="b",
+    )[0]
+    ranked = rank_sources([weak, strong], label="Dune: Part Two")
+    assert ranked[0].url == "https://example.com/b"
+    assert ranked[0].rank_score > ranked[1].rank_score
+
+
+def test_rank_sources_keeps_relevant_reviews_ahead_of_viral_clips():
+    review = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Dune: Part Two review",
+                    "url": "https://example.com/review",
+                    "content": "Critics say Dune: Part Two is stronger than the first film.",
+                    "score": 0.84,
+                    "published_date": "Fri, 16 Feb 2024 00:00:00 GMT",
+                }
+            ]
+        },
+        tag="review",
+    )[0]
+    clip = parse_oriane_video_results(
+        {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_viral",
+                        "platform": "tiktok",
+                        "platformId": "999",
+                        "profileHandle": "fanedit",
+                        "title": None,
+                        "caption": "dune edit #dune",
+                        "viewsCount": 2200000,
+                        "likesCount": 462000,
+                    }
+                ]
+            }
+        },
+        limit=1,
+    )[0]
+    ranked = rank_sources([clip, review], label="Dune: Part Two")
+    assert ranked[0].provider == "tavily"
+    assert ranked[0].url == "https://example.com/review"
+
+
+def test_evidence_lines_keeps_text_and_video():
+    review = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Critics review",
+                    "url": "https://example.com/review",
+                    "content": "Critics call the sequel a step up.",
+                    "score": 0.8,
+                }
+            ]
+        },
+        tag="review",
+    )
+    clips = [
+        parse_oriane_video_results(
+            {
+                "data": {
+                    "results": [
+                        {
+                            "id": f"cnt_{idx}",
+                            "platform": "tiktok",
+                            "platformId": str(idx),
+                            "profileHandle": "fan",
+                            "caption": f"clip {idx}",
+                            "viewsCount": 1_000_000 - idx,
+                        }
+                    ]
+                }
+            },
+            limit=1,
+        )[0]
+        for idx in range(10)
+    ]
+    lines = evidence_lines(review + clips, per_kind=8)
+    assert any("Critics call the sequel" in line for line in lines)
+    assert sum("clip " in line for line in lines) == 8
+
+
+def test_source_evidence_includes_transcript_and_comment():
+    src = parse_oriane_video_results(
+        {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_ev",
+                        "platform": "youtube",
+                        "platformId": "abc",
+                        "profileHandle": "reviewer",
+                        "title": "Dune review",
+                        "caption": "Short caption.",
+                        "viewsCount": 1000,
+                        "publishedAt": "2026-12-11T00:00:00.000Z",
+                        "commentsGlobalSentimentPolarity": 0.5,
+                        "commentsGlobalSentimentPolarityConfidence": 0.9,
+                        "media": [{"transcript": "Pays off the first film."}],
+                        "popularComments": [
+                            {"content": "Better than part one.", "likesCount": 4}
+                        ],
+                    }
+                ]
+            }
+        },
+        limit=1,
+    )[0]
+    text = source_evidence(src)
+    assert "Pays off the first film" in text
+    assert "Better than part one" in text
+    assert "1000" in text or "1,000" in text
+
+
+def test_extract_presentation_uses_source_image_when_oriane_image_missing():
+    sources = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Poster page",
+                    "url": "https://example.com/poster",
+                    "content": "Still from the film.",
+                    "images": [{"url": "https://images.example.com/still.jpg"}],
+                }
+            ]
+        },
+        tag="g",
+    )
+    presentation = extract_presentation(
+        label="Dune: Part Two",
+        sources=sources,
+        oriane_items=None,
+        tavily_general={"images": [{"url": "https://images.example.com/hero.jpg"}]},
+    )
+    assert presentation.image_url in {
+        "https://images.example.com/still.jpg",
+        "https://images.example.com/hero.jpg",
+    }
+    assert presentation.pricing is None
+    assert presentation.conditions is None
+
+
+def test_build_combined_results_copies_source_metadata():
+    sources = parse_tavily_results(
+        {
+            "results": [
+                {
+                    "title": "Review",
+                    "url": "https://example.com/r",
+                    "content": "Great sequel.",
+                    "score": 0.7,
+                    "favicon": "https://example.com/favicon.ico",
+                    "published_date": "Fri, 16 Feb 2024 00:00:00 GMT",
+                }
+            ]
+        },
+        tag="g",
+    )
+    rows = build_combined_results(sources, None)
+    assert rows[0].relevance_score == 0.7
+    assert rows[0].favicon_url == "https://example.com/favicon.ico"
+    assert rows[0].published_at == "Fri, 16 Feb 2024 00:00:00 GMT"

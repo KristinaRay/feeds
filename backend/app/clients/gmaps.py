@@ -7,6 +7,7 @@ import httpx
 from app.api.schemas import Category, PlaceInfo
 from app.config import Settings
 from app.observability import metrics
+from app.observability.langfuse import observation
 
 logger = logging.getLogger(__name__)
 
@@ -99,23 +100,39 @@ async def fetch_place(
         "Content-Type": "application/json",
     }
     try:
-        resp = await client.post(
-            url,
-            json={"textQuery": query, "pageSize": 1},
-            headers=headers,
-            timeout=settings.request_timeout_sec,
-        )
-        resp.raise_for_status()
-        place = parse_place(resp.json(), query=query, api_key=api_key)
-        if place is None:
-            place = place_link_fallback(query)
-            place = place.model_copy(
-                update={
-                    "static_map_url": maps_static_preview_url(api_key, query),
-                    "embed_url": _embed_url(api_key, place_id=None, query=query),
-                }
+        with observation(
+            settings,
+            "gmaps.fetch_place",
+            as_type="tool",
+            input={"query": query},
+        ) as obs:
+            resp = await client.post(
+                url,
+                json={"textQuery": query, "pageSize": 1},
+                headers=headers,
+                timeout=settings.request_timeout_sec,
             )
-        return place
+            resp.raise_for_status()
+            place = parse_place(resp.json(), query=query, api_key=api_key)
+            if place is None:
+                place = place_link_fallback(query)
+                place = place.model_copy(
+                    update={
+                        "static_map_url": maps_static_preview_url(api_key, query),
+                        "embed_url": _embed_url(api_key, place_id=None, query=query),
+                    }
+                )
+            try:
+                obs.update(
+                    output={
+                        "name": place.name,
+                        "rating": place.rating,
+                        "fallback_only": place.name is None,
+                    }
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+            return place
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="gmaps").inc()
         logger.warning(

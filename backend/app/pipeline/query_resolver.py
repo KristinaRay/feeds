@@ -14,6 +14,7 @@ _GENERIC = {
     Category.book: "book reader reviews",
     Category.course: "online course student reviews",
     Category.destination: "travel destination visitor reviews",
+    Category.news: "recent news reporting and fact checks",
 }
 
 _SUFFIX = {
@@ -27,6 +28,7 @@ _SUFFIX = {
     Category.book: "book reviews",
     Category.course: "course reviews",
     Category.destination: "travel reviews",
+    Category.news: "news facts",
 }
 
 _NOISE_TOKENS = {
@@ -72,6 +74,27 @@ def label_from_url(raw_url: str) -> str:
     return host or raw_url[:120]
 
 
+def classification_text(
+    req: ReviewFlowRequest, *, vision_label: str | None = None
+) -> str:
+    """Build the text a category classifier should read."""
+    parts: list[str] = []
+    if req.input_mode == InputMode.text:
+        parts.append(req.text or "")
+    elif req.input_mode == InputMode.url:
+        raw_url = req.url or ""
+        parts.append(raw_url)
+        parts.append(label_from_url(raw_url) if raw_url else "")
+    else:
+        if vision_label:
+            parts.append(vision_label)
+        if req.text_hint:
+            parts.append(req.text_hint)
+    if req.question and req.question.strip():
+        parts.append(f"Question: {req.question.strip()}")
+    return "\n".join(part.strip() for part in parts if part and part.strip())
+
+
 def resolve_query(
     req: ReviewFlowRequest, *, vision_label: str | None = None
 ) -> ResolvedQuery:
@@ -94,17 +117,24 @@ def resolve_query(
             base = vision_label
         elif req.text_hint and req.text_hint.strip():
             base = req.text_hint.strip()
-        else:
+        elif req.category is not None:
             base = _GENERIC[req.category]
+        else:
+            base = (req.question or "").strip() or "reviews"
         image_query_inferred = not bool(vision_label or (req.text_hint or "").strip())
 
-    suffix = _SUFFIX[req.category]
     question = (req.question or "").strip()
-
-    general = f"{base} {suffix}"
-    if question:
-        general = f"{general} {question}"
-    video = f"{base} {suffix} video youtube"
+    if req.category is None:
+        general = base
+        if question and question != base:
+            general = f"{general} {question}"
+        video = f"{base} video youtube"
+    else:
+        suffix = _SUFFIX[req.category]
+        general = f"{base} {suffix}"
+        if question:
+            general = f"{general} {question}"
+        video = f"{base} {suffix} video youtube"
     return ResolvedQuery(
         label=base,
         general_query=general,

@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.api.schemas import (
+    Category,
     CombinedResultRow,
     ContentItem,
     InputMode,
@@ -14,25 +15,34 @@ from app.api.schemas import (
     ReviewFlowRequest,
     ReviewSource,
     ReviewSummaryResponse,
+    SocialReach,
 )
-from app.clients import gmaps, mobbin, nebius, oriane, tavily
+from app.clients import gmaps, nebius, oriane, tavily
 from app.config import Settings
 from app.fallbacks import data as layout_fixtures
-from app.fallbacks import reviews as review_fixtures
 from app.observability import metrics
-from app.observability.langfuse import pipeline_trace, span, update_trace
+from app.observability.langfuse import (
+    pipeline_trace,
+    score_trace,
+    span,
+    trace_id_of,
+    update_trace,
+)
 from app.observability.log import log_event
-from app.pipeline.query_resolver import resolve_query
+from app.pipeline.query_resolver import classification_text, resolve_query
 from app.pipeline.summarize import (
     answer_question_extractive,
     apply_ai_summary,
     attach_tiktok_thumbnails,
     build_combined_results,
     build_summary,
+    evidence_lines,
     extract_presentation,
     filter_video_sources,
     parse_oriane_video_results,
+    parse_social_reach,
     parse_tavily_results,
+    rank_sources,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,60 +72,102 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
     question_answer: str | None = None
     oriane_items: list[ContentItem] = []
     combined_results: list[CombinedResultRow] = []
+    social_reach: SocialReach | None = None
+    oriane_video_payload: dict[str, Any] | None = None
+    langfuse_trace_id: str | None = None
 
+    supplied_category = req.category
+    category_name = supplied_category.value if supplied_category is not None else "unlabeled"
     with pipeline_trace(
         settings,
         "review_summary",
         metadata={
-            "category": req.category.value,
+            "category": category_name,
             "input_mode": req.input_mode.value,
         },
         input={
-            "category": req.category.value,
+            "category": category_name,
             "input_mode": req.input_mode.value,
             "text": req.text,
             "url": req.url,
             "text_hint": req.text_hint,
             "question": req.question,
         },
-        tags=["proofly", req.category.value, f"mode:{req.input_mode.value}"],
+        tags=["proofly", category_name, f"mode:{req.input_mode.value}"],
+        session_id=req.session_id,
+        user_id=req.user_id,
     ) as trace:
+        langfuse_trace_id = trace_id_of(trace)
         vision_label: str | None = None
         async with httpx.AsyncClient() as client:
             if req.input_mode == InputMode.image:
-                with span(trace, "nebius.vision", category=req.category.value):
+                vision_category = (
+                    supplied_category.value if supplied_category is not None else "subject"
+                )
+                with span(trace, "nebius.vision", as_type="chain", category=vision_category):
                     try:
                         vision_label = await nebius.describe_image(
                             settings,
                             client,
                             image_base64=req.image_base64 or "",
-                            category=req.category.value,
+                            category=vision_category,
                             hint=req.text_hint,
                         )
                     except (RuntimeError, httpx.HTTPError, KeyError, ValueError):
                         metrics.FALLBACKS.labels(source="nebius").inc()
                         degraded_sources.append("nebius")
 
-            resolved = resolve_query(req, vision_label=vision_label)
+            if supplied_category is None:
+                query_for_category = classification_text(req, vision_label=vision_label)
+                inferred: Category | None = None
+                if query_for_category:
+                    with span(trace, "nebius.category", as_type="chain"):
+                        try:
+                            inferred = await nebius.classify_category(
+                                settings,
+                                client,
+                                query=query_for_category,
+                            )
+                        except (RuntimeError, httpx.HTTPError, KeyError, ValueError):
+                            if settings.nebius_api_key:
+                                metrics.FALLBACKS.labels(source="nebius").inc()
+                                if "nebius" not in degraded_sources:
+                                    degraded_sources.append("nebius")
+                            inferred = None
+                req = req.model_copy(update={"category": inferred})
 
-            with span(trace, "tavily.search", query=resolved.general_query):
+            category_name = req.category.value if req.category is not None else "subject"
+            update_trace(trace, metadata={"category": category_name})
+
+            with span(
+                trace,
+                "query.resolve",
+                input={"vision_label": vision_label},
+            ):
+                resolved = resolve_query(req, vision_label=vision_label)
+                update_trace(
+                    trace,
+                    metadata={
+                        "query_label": resolved.label,
+                        "general_query": resolved.general_query,
+                        "video_query": resolved.video_query,
+                    },
+                )
+
+            with span(trace, "parallel.fetch", as_type="chain", label=resolved.label):
+                search_topic = "news" if req.category == Category.news else None
                 general_task = tavily.search(
                     settings,
                     client,
                     query=resolved.general_query,
                     max_results=settings.tavily_max_general_results,
+                    topic=search_topic,
                 )
                 video_task = tavily.search(
                     settings,
                     client,
                     query=resolved.video_query,
                     max_results=settings.tavily_max_video_results,
-                )
-                ref_task = mobbin.fetch_reference(
-                    settings,
-                    client,
-                    topic=f"{req.category.value} reviews",
-                    screen_id=req.mobbin_screen_id,
                 )
                 enrich_task = oriane.fetch_content(
                     settings,
@@ -132,13 +184,12 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                 )
                 place_task = (
                     gmaps.fetch_place(settings, client, query=resolved.label)
-                    if req.category in gmaps.PLACE_CATEGORIES
+                    if req.category is not None and req.category in gmaps.PLACE_CATEGORIES
                     else None
                 )
                 tasks: list[Coroutine[Any, Any, Any]] = [
                     general_task,
                     video_task,
-                    ref_task,
                     enrich_task,
                     oriane_video_task,
                 ]
@@ -146,8 +197,9 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                     tasks.append(place_task)
                 results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            g_res, v_res, ref_res, enrich_res, oriane_vid_res = results[:5]
-            place_res = results[5] if place_task is not None else None
+            g_res, v_res, enrich_res, oriane_vid_res = results[:4]
+            place_res = results[4] if place_task is not None else None
+            reference = layout_fixtures.fixture_reference(f"{category_name} reviews")
 
             if not isinstance(g_res, BaseException):
                 tavily_general = g_res
@@ -159,18 +211,6 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
             if isinstance(g_res, BaseException) and isinstance(v_res, BaseException):
                 metrics.FALLBACKS.labels(source="tavily").inc()
                 degraded_sources.append("tavily")
-                sources = review_fixtures.fixture_sources(resolved.label)
-
-            if isinstance(ref_res, BaseException):
-                metrics.FALLBACKS.labels(source="mobbin").inc()
-                degraded_sources.append("mobbin")
-                reference = layout_fixtures.fixture_reference(
-                    f"{req.category.value} reviews", req.mobbin_screen_id
-                )
-                reference.pattern = "review_summary"
-            else:
-                reference = ref_res
-                reference.pattern = reference.pattern or "review_summary"
 
             if not isinstance(enrich_res, BaseException) and enrich_res:
                 oriane_items = list(enrich_res)
@@ -178,20 +218,24 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                     "items": [item.model_dump() for item in oriane_items],
                     "source": "oriane",
                 }
-            elif isinstance(enrich_res, BaseException):
-                metrics.FALLBACKS.labels(source="oriane").inc()
-                degraded_sources.append("oriane")
 
+            videos_failed = isinstance(oriane_vid_res, BaseException)
             if not isinstance(oriane_vid_res, BaseException) and oriane_vid_res:
+                oriane_video_payload = oriane_vid_res
                 sources.extend(
                     parse_oriane_video_results(
                         oriane_vid_res,
                         limit=settings.oriane_max_video_results,
                     )
                 )
-            elif isinstance(oriane_vid_res, BaseException):
+
+            if videos_failed:
                 metrics.FALLBACKS.labels(source="oriane_videos").inc()
-                degraded_sources.append("oriane_videos")
+                if oriane_items:
+                    degraded_sources.append("oriane_videos")
+                else:
+                    metrics.FALLBACKS.labels(source="oriane").inc()
+                    degraded_sources.append("oriane")
 
             if place_res is not None:
                 if isinstance(place_res, BaseException):
@@ -202,61 +246,66 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                 else:
                     place = place_res
 
-            sources = _dedupe_sources(sources)
-            await attach_tiktok_thumbnails(
-                client,
-                sources,
-                timeout=settings.request_timeout_sec,
-            )
+            sources = rank_sources(_dedupe_sources(sources), label=resolved.label)
+            if oriane_video_payload is not None:
+                social_reach = parse_social_reach(oriane_video_payload, sources=sources)
+            with span(trace, "tiktok.thumbnails", as_type="tool"):
+                await attach_tiktok_thumbnails(
+                    client,
+                    sources,
+                    timeout=settings.request_timeout_sec,
+                )
 
             question = (req.question or "").strip() or None
-            snippet_texts = [s.snippet or s.title for s in sources]
+            snippet_texts = evidence_lines(sources)
             tavily_answer = str((tavily_general or {}).get("answer") or "")
 
             if question:
-                with span(trace, "nebius.qa", question=question):
+                with span(trace, "nebius.qa", as_type="chain", question=question):
                     try:
                         question_answer = await nebius.answer_question(
                             settings,
                             client,
                             question=question,
                             label=resolved.label,
-                            category=req.category.value,
+                            category=category_name,
                             context_snippets=snippet_texts,
                         )
                     except (RuntimeError, httpx.HTTPError, KeyError, ValueError):
-                        question_answer = answer_question_extractive(
-                            question,
-                            sources,
-                            tavily_answer=tavily_answer,
-                        )
+                        with span(trace, "summarize.extractive_qa", as_type="span", fallback=True):
+                            question_answer = answer_question_extractive(
+                                question,
+                                sources,
+                                tavily_answer=tavily_answer,
+                            )
 
-            with span(trace, "assemble.summary", sources=len(sources)):
-                if "tavily" in degraded_sources:
-                    summary = review_fixtures.fixture_summary(resolved.label, req.category)
-                    presentation = review_fixtures.fixture_presentation(resolved.label)
-                else:
-                    summary = build_summary(
-                        label=resolved.label,
-                        category=req.category.value,
-                        tavily_general=tavily_general,
-                        tavily_video=tavily_video,
-                        sources=sources,
-                    )
-                    presentation = extract_presentation(
-                        label=resolved.label,
-                        sources=sources,
-                        oriane_items=oriane_items or None,
-                        tavily_general=tavily_general,
-                    )
+            with span(
+                trace,
+                "assemble.summary",
+                sources=len(sources),
+                degraded_sources=degraded_sources,
+            ):
+                summary = build_summary(
+                    label=resolved.label,
+                    category=category_name,
+                    tavily_general=tavily_general,
+                    tavily_video=tavily_video,
+                    sources=sources,
+                )
+                presentation = extract_presentation(
+                    label=resolved.label,
+                    sources=sources,
+                    oriane_items=oriane_items or None,
+                    tavily_general=tavily_general,
+                )
 
-            with span(trace, "nebius.summary", snippets=len(snippet_texts)):
+            with span(trace, "nebius.summary", as_type="chain", snippets=len(snippet_texts)):
                 try:
                     ai_summary = await nebius.summarize_reviews(
                         settings,
                         client,
                         label=resolved.label,
-                        category=req.category.value,
+                        category=category_name,
                         context_snippets=snippet_texts,
                         tavily_answer=tavily_answer,
                     )
@@ -284,6 +333,12 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                 "degraded_sources": degraded_sources,
             },
         )
+        score_trace(
+            trace,
+            name="pipeline_success",
+            value=0.0 if degraded_sources else 1.0,
+            comment=",".join(degraded_sources) if degraded_sources else None,
+        )
 
     video_results = filter_video_sources(sources)
     combined_results = build_combined_results(sources, oriane_items or None)
@@ -292,7 +347,7 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
     log_event(
         logger,
         "review_pipeline_complete",
-        category=req.category.value,
+        category=category_name,
         input_mode=req.input_mode.value,
         degraded=bool(degraded_sources),
         degraded_sources=degraded_sources,
@@ -313,9 +368,11 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
         links=links,
         presentation=presentation,
         place=place,
+        social_reach=social_reach,
         reference=reference,
         metadata=metadata,
         degraded=bool(degraded_sources),
         degraded_sources=degraded_sources,
         latency_ms=round(latency_ms, 2),
+        langfuse_trace_id=langfuse_trace_id,
     )

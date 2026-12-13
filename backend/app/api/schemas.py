@@ -14,6 +14,7 @@ class Category(StrEnum):
     book = "book"
     course = "course"
     destination = "destination"
+    news = "news"
 
 
 class InputMode(StrEnum):
@@ -24,8 +25,9 @@ class InputMode(StrEnum):
 
 class FlowRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=200)
-    mobbin_screen_id: str | None = None
     limit: int = Field(default=6, ge=1, le=24)
+    session_id: str | None = Field(default=None, max_length=128)
+    user_id: str | None = Field(default=None, max_length=128)
 
 
 class ReferenceLayout(BaseModel):
@@ -35,7 +37,7 @@ class ReferenceLayout(BaseModel):
     columns: int = 2
     show_hero: bool = True
     accent_color: str = "#5B5FEA"
-    source: str = "mobbin"
+    source: str = "default"
 
 
 class ContentItem(BaseModel):
@@ -65,14 +67,15 @@ class FlowResponse(BaseModel):
 
 
 class ReviewFlowRequest(BaseModel):
-    category: Category
+    category: Category | None = None
     input_mode: InputMode
     text: str | None = Field(default=None, max_length=500)
     text_hint: str | None = Field(default=None, max_length=300)
     image_base64: str | None = None
     url: str | None = Field(default=None, max_length=2000)
     question: str | None = Field(default=None, max_length=500)
-    mobbin_screen_id: str | None = None
+    session_id: str | None = Field(default=None, max_length=128)
+    user_id: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def check_input(self) -> "ReviewFlowRequest":
@@ -102,6 +105,30 @@ class ReviewSource(BaseModel):
     sentiment_score: float = 0.0
     provider: str = "tavily"
     thumbnail_url: str | None = None
+    published_at: str | None = None
+    relevance_score: float | None = None
+    favicon_url: str | None = None
+    image_url: str | None = None
+    platform: str | None = None
+    platform_type: str | None = None
+    author_name: str | None = None
+    author_handle: str | None = None
+    author_avatar_url: str | None = None
+    author_verified: bool | None = None
+    author_followers: int | None = None
+    views_count: int | None = None
+    likes_count: int | None = None
+    comments_count: int | None = None
+    shares_count: int | None = None
+    interactions_count: int | None = None
+    duration_sec: float | None = None
+    hashtags: list[str] = Field(default_factory=list)
+    engagement_rate: float | None = None
+    comment_sentiment: float | None = None
+    transcript_excerpt: str | None = None
+    popular_comments: list[str] = Field(default_factory=list)
+    language: str | None = None
+    rank_score: float = 0.0
 
 
 class ReviewQuote(BaseModel):
@@ -139,6 +166,30 @@ class CombinedResultRow(BaseModel):
     tags: list[str] = Field(default_factory=list)
     sentiment_score: float | None = None
     thumbnail_url: str | None = None
+    published_at: str | None = None
+    relevance_score: float | None = None
+    favicon_url: str | None = None
+    image_url: str | None = None
+    platform: str | None = None
+    author_name: str | None = None
+    author_handle: str | None = None
+    author_verified: bool | None = None
+    views_count: int | None = None
+    likes_count: int | None = None
+    comments_count: int | None = None
+    duration_sec: float | None = None
+    popular_comments: list[str] = Field(default_factory=list)
+    rank_score: float = 0.0
+
+
+class SocialReach(BaseModel):
+    video_count: int = 0
+    total_views: int | None = None
+    average_views: float | None = None
+    total_likes: int | None = None
+    total_interactions: int | None = None
+    average_engagement: float | None = None
+    platforms: list[str] = Field(default_factory=list)
 
 
 class ReviewSummary(BaseModel):
@@ -156,7 +207,7 @@ class ReviewSummary(BaseModel):
 
 
 class ReviewSummaryResponse(BaseModel):
-    category: Category
+    category: Category | None = None
     query_label: str
     image_query_inferred: bool
     vision_label: str | None = None
@@ -169,8 +220,10 @@ class ReviewSummaryResponse(BaseModel):
     links: list[ReviewSource]
     presentation: EntityPresentation
     place: PlaceInfo | None = None
+    social_reach: SocialReach | None = None
     reference: ReferenceLayout
     metadata: dict | None = None
     degraded: bool
     degraded_sources: list[str]
     latency_ms: float
+    langfuse_trace_id: str | None = None

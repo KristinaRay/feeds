@@ -1,15 +1,15 @@
 from app.api.schemas import ContentItem, ReferenceLayout
 
 
-def fixture_reference(topic: str, screen_id: str | None) -> ReferenceLayout:
+def fixture_reference(topic: str, screen_id: str | None = None) -> ReferenceLayout:
     return ReferenceLayout(
-        screen_id=screen_id or "fixture-discovery-feed",
-        pattern="discovery_feed",
-        title=f"Mobbin-style feed for {topic}",
+        screen_id=screen_id or "default-review-summary",
+        pattern="review_summary",
+        title=f"Review summary for {topic}",
         columns=2,
         show_hero=True,
         accent_color="#5B5FEA",
-        source="fixture",
+        source="default",
     )
 
 

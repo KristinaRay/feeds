@@ -1,1 +1,1 @@
-"""Upstream API clients (Mobbin, Oriane). MCP can call the same functions later."""
+"""Upstream API clients (Oriane, Tavily, Nebius, Maps). MCP can call the same functions later."""

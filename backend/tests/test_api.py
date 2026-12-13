@@ -32,10 +32,17 @@ def test_review_summary_fixture_mode():
     assert body["category"] == "hotel"
     assert body["degraded"] is True
     assert body["summary"]["overall_review"]
-    assert body["presentation"]["pricing"]
-    assert len(body["links"]) >= 1
+    assert body["presentation"]["pricing"] is None
+    assert body["presentation"]["conditions"] is None
+    assert body["summary"]["top_positive"] == []
+    assert body["summary"]["top_negative"] == []
+    assert body["links"] == []
+    assert "example.com" not in r.text
     assert body["place"]["maps_url"]
-    assert body["place"]["maps_url"]
+    assert body["summary"]["overall_sentiment"] == "neutral"
+    assert body["summary"]["pros"] == []
+    assert body["summary"]["cons"] == []
+    assert "No review sources were found" in body["summary"]["overall_review"]
 
 
 def test_review_summary_url_mode():
@@ -66,6 +73,18 @@ def test_review_summary_with_question():
     assert r.status_code == 200
     body = r.json()
     assert body["question"] == "Is it good for kids?"
+
+
+def test_review_summary_accepts_missing_category():
+    r = client.post(
+        "/api/v1/flows/review-summary",
+        json={"input_mode": "text", "text": "Dune"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["category"] is None
+    assert body["query_label"] == "Dune"
+    assert body["place"] is None
 
 
 def test_review_summary_requires_url():

@@ -6,6 +6,7 @@ import httpx
 from app.api.schemas import ContentItem
 from app.config import Settings
 from app.observability import metrics
+from app.observability.langfuse import observation
 
 logger = logging.getLogger(__name__)
 
@@ -91,14 +92,25 @@ async def fetch_content(
 
     url = f"{base_url.rstrip('/')}/content/search"
     try:
-        resp = await client.get(
-            url,
-            params={"q": topic, "limit": limit},
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=settings.request_timeout_sec,
-        )
-        resp.raise_for_status()
-        return _parse_items(resp.json(), limit)
+        with observation(
+            settings,
+            "oriane.fetch_content",
+            as_type="tool",
+            input={"topic": topic, "limit": limit},
+        ) as obs:
+            resp = await client.get(
+                url,
+                params={"q": topic, "limit": limit},
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=settings.request_timeout_sec,
+            )
+            resp.raise_for_status()
+            items = _parse_items(resp.json(), limit)
+            try:
+                obs.update(output={"item_count": len(items)})
+            except (AttributeError, TypeError, ValueError):
+                pass
+            return items
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="oriane").inc()
         logger.warning("oriane_fetch_failed", extra={"extra_fields": {"error": str(exc)}})
@@ -130,16 +142,61 @@ async def search_videos(
         "sort": "viewsCount:desc",
     }
     body = build_contents_search_body(topic)
-    try:
+    timeout = max(settings.request_timeout_sec, 20.0)
+
+    async def _request(projection_name: str) -> dict[str, Any]:
+        params["projection"] = projection_name
         resp = await client.post(
             url,
             params=params,
             json=body,
             headers={"Authorization": f"Bearer {api_key}"},
-            timeout=max(settings.request_timeout_sec, 15.0),
+            timeout=timeout,
         )
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError("oriane_video_payload")
+        return data
+
+    try:
+        with observation(
+            settings,
+            "oriane.search_videos",
+            as_type="tool",
+            input={"topic": topic, "limit": limit, "projection": projection},
+        ) as obs:
+            used_projection = projection
+            try:
+                data = await _request(projection)
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                if projection == "basic":
+                    raise
+                logger.warning(
+                    "oriane_video_projection_fallback",
+                    extra={
+                        "extra_fields": {
+                            "error": str(exc),
+                            "projection": projection,
+                            "topic": topic[:80],
+                        }
+                    },
+                )
+                used_projection = "basic"
+                data = await _request("basic")
+            raw_data = data.get("data")
+            block: dict[str, Any] = raw_data if isinstance(raw_data, dict) else data
+            results = block.get("results") or []
+            try:
+                obs.update(
+                    output={
+                        "video_count": len(results),
+                        "projection": used_projection,
+                    }
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+            return data
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="oriane_videos").inc()
         logger.warning(

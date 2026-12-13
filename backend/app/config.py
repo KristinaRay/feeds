@@ -15,12 +15,10 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "proofly"
-    mobbin_api_base_url: str | None = None
-    mobbin_api_key: str | None = None
     oriane_api_base_url: str | None = None
     oriane_api_key: str | None = None
     oriane_max_video_results: int = 20
-    oriane_video_projection: str = "basic"
+    oriane_video_projection: str = "full"
     tavily_api_key: str | None = None
     tavily_mcp_url: str | None = None
     tavily_mcp_mode: str = "remote"

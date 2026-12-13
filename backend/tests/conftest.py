@@ -17,8 +17,6 @@ from app.config import Settings, get_settings
 @pytest.fixture
 def unconfigured_settings() -> Settings:
     return Settings(
-        mobbin_api_base_url=None,
-        mobbin_api_key=None,
         oriane_api_base_url=None,
         oriane_api_key=None,
         tavily_api_key=None,
@@ -33,7 +31,6 @@ def unconfigured_settings() -> Settings:
 def _isolate_upstream_keys(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
     get_settings.cache_clear()
     for key in (
-        "MOBBIN_API_KEY",
         "ORIANE_API_KEY",
         "TAVILY_API_KEY",
         "NEBIUS_API_KEY",
@@ -41,7 +38,6 @@ def _isolate_upstream_keys(monkeypatch: pytest.MonkeyPatch) -> Generator[None, N
         "NEBIUS_VISION_MODEL",
         "NEBIUS_RESEARCH_MODEL",
         "GOOGLE_MAPS_API_KEY",
-        "MOBBIN_API_BASE_URL",
         "ORIANE_API_BASE_URL",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
