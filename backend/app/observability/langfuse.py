@@ -37,6 +37,23 @@ def _configured(settings: Settings) -> bool:
     return bool(settings.langfuse_public_key and settings.langfuse_secret_key)
 
 
+def _shutdown_client(client: Any) -> None:
+    try:
+        client.shutdown()
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
+def shutdown_langfuse() -> None:
+    """Shut down the cached client and clear it so a later call can recreate it."""
+    global _client, _client_key
+    client = _client
+    _client = None
+    _client_key = None
+    if client is not None:
+        _shutdown_client(client)
+
+
 def get_langfuse(settings: Settings) -> Any | None:
     """Singleton Langfuse client per (public, secret, host) tuple."""
     global _client, _client_key
@@ -46,6 +63,11 @@ def get_langfuse(settings: Settings) -> Any | None:
     secret = settings.langfuse_secret_key or ""
     host = settings.langfuse_host
     key = (public, secret, host)
+    if _client is not None and _client_key != key:
+        previous = _client
+        _client = None
+        _client_key = None
+        _shutdown_client(previous)
     if _client is None or _client_key != key:
         try:
             from langfuse import Langfuse

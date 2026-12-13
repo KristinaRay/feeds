@@ -136,8 +136,12 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                             inferred = None
                 req = req.model_copy(update={"category": inferred})
 
-            category_name = req.category.value if req.category is not None else "subject"
-            update_trace(trace, metadata={"category": category_name})
+            if req.category is not None:
+                category_name = req.category.value
+                update_trace(trace, metadata={"category": category_name})
+            else:
+                category_name = "subject"
+                update_trace(trace, metadata={"category": "unlabeled"})
 
             with span(
                 trace,
@@ -212,6 +216,7 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                 metrics.FALLBACKS.labels(source="tavily").inc()
                 degraded_sources.append("tavily")
 
+            metadata_failed = isinstance(enrich_res, BaseException)
             if not isinstance(enrich_res, BaseException) and enrich_res:
                 oriane_items = list(enrich_res)
                 metadata = {
@@ -236,6 +241,15 @@ async def run_review_flow(settings: Settings, req: ReviewFlowRequest) -> ReviewS
                 else:
                     metrics.FALLBACKS.labels(source="oriane").inc()
                     degraded_sources.append("oriane")
+
+            if (
+                metadata_failed
+                and settings.oriane_api_key
+                and settings.oriane_api_base_url
+                and "oriane_metadata" not in degraded_sources
+            ):
+                metrics.FALLBACKS.labels(source="oriane").inc()
+                degraded_sources.append("oriane_metadata")
 
             if place_res is not None:
                 if isinstance(place_res, BaseException):

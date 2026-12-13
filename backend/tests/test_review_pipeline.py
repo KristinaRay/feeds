@@ -153,6 +153,15 @@ def test_resolve_without_category_searches_query_itself():
     assert resolved.video_query == "Dune video youtube"
 
 
+def test_resolve_without_category_or_question_uses_input_text():
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Dune")
+    resolved = resolve_query(req)
+    assert resolved.label == "Dune"
+    assert resolved.general_query == "Dune"
+    assert resolved.video_query == "Dune video youtube"
+    assert "reviews reviews" not in resolved.general_query
+
+
 def test_resolve_without_category_keeps_image_hint():
     req = ReviewFlowRequest(
         input_mode=InputMode.image,
@@ -585,6 +594,58 @@ async def test_missing_category_stays_open_when_several_fit(
 
 
 @pytest.mark.asyncio
+async def test_ambiguous_category_keeps_unlabeled_trace_metadata(
+    unconfigured_settings: Settings, monkeypatch
+):
+    updates: list[dict] = []
+
+    def capture(_trace, **fields):
+        updates.append(fields)
+
+    async def fake_classify(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.nebius.classify_category", fake_classify)
+    monkeypatch.setattr("app.pipeline.review_orchestrator.update_trace", capture)
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Dune")
+    result = await run_review_flow(unconfigured_settings, req)
+    assert result.category is None
+    category_updates = [
+        item["metadata"]["category"]
+        for item in updates
+        if isinstance(item.get("metadata"), dict) and "category" in item["metadata"]
+    ]
+    assert category_updates
+    assert category_updates[-1] == "unlabeled"
+    assert "subject" not in category_updates
+
+
+@pytest.mark.asyncio
+async def test_inferred_category_updates_trace_metadata(
+    unconfigured_settings: Settings, monkeypatch
+):
+    updates: list[dict] = []
+
+    def capture(_trace, **fields):
+        updates.append(fields)
+
+    async def fake_classify(*args, **kwargs):
+        return Category.hotel
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.nebius.classify_category", fake_classify)
+    monkeypatch.setattr("app.pipeline.review_orchestrator.update_trace", capture)
+    req = ReviewFlowRequest(input_mode=InputMode.text, text="Harbor Quay Inn")
+    result = await run_review_flow(unconfigured_settings, req)
+    assert result.category == Category.hotel
+    category_updates = [
+        item["metadata"]["category"]
+        for item in updates
+        if isinstance(item.get("metadata"), dict) and "category" in item["metadata"]
+    ]
+    assert "hotel" in category_updates
+
+
+@pytest.mark.asyncio
 async def test_explicit_category_skips_classification(
     unconfigured_settings: Settings, monkeypatch
 ):
@@ -752,6 +813,55 @@ async def test_oriane_videos_keep_source_available_when_metadata_fetch_fails(
     assert "oriane_videos" not in result.degraded_sources
     assert any(src.provider == "oriane" for src in result.sources)
     assert "mobbin" not in result.degraded_sources
+
+
+@pytest.mark.asyncio
+async def test_oriane_metadata_failure_is_recorded_when_videos_succeed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = Settings(
+        oriane_api_base_url="https://oriane.test",
+        oriane_api_key="test",
+        tavily_api_key=None,
+        nebius_api_key=None,
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+    )
+
+    async def fail_metadata(*_a, **_k):
+        raise RuntimeError("oriane metadata unavailable")
+
+    async def fake_videos(*_a, **_k):
+        return {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_ok",
+                        "platform": "youtube",
+                        "platformId": "abc123xyz",
+                        "profileHandle": "reviewer",
+                        "title": "Moon claim review",
+                        "caption": "No evidence of aliens on the Moon.",
+                        "format": "video",
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr("app.pipeline.review_orchestrator.oriane.fetch_content", fail_metadata)
+    monkeypatch.setattr("app.pipeline.review_orchestrator.oriane.search_videos", fake_videos)
+
+    req = ReviewFlowRequest(
+        category=Category.news,
+        input_mode=InputMode.text,
+        text="are there aliens on the Moon?",
+    )
+    result = await run_review_flow(settings, req)
+    assert "oriane_metadata" in result.degraded_sources
+    assert result.degraded is True
+    assert "oriane" not in result.degraded_sources
+    assert "oriane_videos" not in result.degraded_sources
+    assert any(src.provider == "oriane" for src in result.sources)
 
 
 @pytest.mark.asyncio
