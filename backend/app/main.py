@@ -8,7 +8,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.api.routes import router
 from app.config import get_settings
-from app.observability.langfuse import verify_langfuse
+from app.observability.langfuse import shutdown_langfuse, verify_langfuse
 from app.observability.log import configure_logging, log_event
 
 configure_logging()
@@ -21,6 +21,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     if status is not None:
         log_event(logger, "langfuse_auth_check", status=status)
     yield
+    shutdown_langfuse()
 
 
 app = FastAPI(title="Proofly", version="0.1.0", lifespan=lifespan)

@@ -5,6 +5,7 @@ import httpx
 
 from app.config import Settings
 from app.observability import metrics
+from app.observability.langfuse import observation
 
 logger = logging.getLogger(__name__)
 
@@ -18,28 +19,71 @@ def classify_url(url: str) -> str:
     return "text"
 
 
+def build_search_payload(query: str, *, max_results: int, api_key: str) -> dict[str, Any]:
+    return {
+        "api_key": api_key,
+        "query": query,
+        "search_depth": "advanced",
+        "include_answer": True,
+        "max_results": max_results,
+        "include_images": True,
+        "include_image_descriptions": True,
+        "include_favicon": True,
+        "include_published_date": True,
+        "include_raw_content": False,
+    }
+
+
 async def search(
     settings: Settings,
     client: httpx.AsyncClient,
     *,
     query: str,
     max_results: int = 8,
+    topic: str | None = None,
 ) -> dict[str, Any]:
     if not settings.tavily_api_key:
         raise RuntimeError("tavily_unconfigured")
 
     url = f"{settings.tavily_api_base_url.rstrip('/')}/search"
-    payload = {
-        "api_key": settings.tavily_api_key,
-        "query": query,
-        "search_depth": "advanced",
-        "include_answer": True,
-        "max_results": max_results,
-    }
+    payload = build_search_payload(
+        query, max_results=max_results, api_key=settings.tavily_api_key or ""
+    )
+    if topic:
+        payload["topic"] = topic
     try:
-        resp = await client.post(url, json=payload, timeout=settings.request_timeout_sec)
-        resp.raise_for_status()
-        return resp.json()
+        with observation(
+            settings,
+            "tavily.search",
+            as_type="tool",
+            input={"query": query, "max_results": max_results},
+        ) as obs:
+            timeout = max(float(settings.request_timeout_sec), 25.0)
+            resp = await client.post(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            results = data.get("results") or []
+            answer = str(data.get("answer") or "")
+            try:
+                obs.update(
+                    output={
+                        "answer": answer[:500] if answer else None,
+                        "result_count": len(results),
+                    }
+                )
+                if answer:
+                    with observation(
+                        settings,
+                        "tavily.answer",
+                        as_type="generation",
+                        model="tavily-search",
+                        input={"query": query},
+                        metadata={"provider": "tavily"},
+                    ) as gen:
+                        gen.update(output=answer)
+            except (AttributeError, TypeError, ValueError):
+                pass
+            return data
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="tavily").inc()
         logger.warning(

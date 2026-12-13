@@ -12,7 +12,7 @@ from app.api.schemas import (
     PrototypePayload,
     ReferenceLayout,
 )
-from app.clients import mobbin, oriane
+from app.clients import oriane
 from app.config import Settings
 from app.fallbacks import data as fixtures
 from app.observability import metrics
@@ -22,7 +22,9 @@ from app.observability.log import log_event
 logger = logging.getLogger(__name__)
 
 
-def _assemble(req: FlowRequest, reference, items) -> PrototypePayload:
+def _assemble(
+    req: FlowRequest, reference: ReferenceLayout, items: list[ContentItem]
+) -> PrototypePayload:
     hero = items[0] if items else None
     return PrototypePayload(
         topic=req.topic,
@@ -36,30 +38,24 @@ def _assemble(req: FlowRequest, reference, items) -> PrototypePayload:
 async def run_flow(settings: Settings, req: FlowRequest) -> FlowResponse:
     started = time.perf_counter()
     degraded_sources: list[str] = []
-    reference: ReferenceLayout
+    reference = fixtures.fixture_reference(req.topic)
     items: list[ContentItem]
 
-    with pipeline_trace(settings, "reference_to_prototype", metadata={"topic": req.topic}) as trace:
+    with pipeline_trace(
+        settings,
+        "reference_to_prototype",
+        metadata={"topic": req.topic},
+        session_id=req.session_id,
+        user_id=req.user_id,
+    ) as trace:
         async with httpx.AsyncClient() as client:
-            with span(trace, "mobbin.fetch", screen_id=req.mobbin_screen_id):
-                ref_task = mobbin.fetch_reference(
-                    settings, client, topic=req.topic, screen_id=req.mobbin_screen_id
-                )
             with span(trace, "oriane.fetch", limit=req.limit):
                 content_task = oriane.fetch_content(
                     settings, client, topic=req.topic, limit=req.limit
                 )
-
-            ref_result, content_result = await asyncio.gather(
-                ref_task, content_task, return_exceptions=True
-            )
-
-        if isinstance(ref_result, BaseException):
-            metrics.FALLBACKS.labels(source="mobbin").inc()
-            degraded_sources.append("mobbin")
-            reference = fixtures.fixture_reference(req.topic, req.mobbin_screen_id)
-        else:
-            reference = cast(ReferenceLayout, ref_result)
+                (content_result,) = await asyncio.gather(
+                    content_task, return_exceptions=True
+                )
 
         if isinstance(content_result, BaseException):
             metrics.FALLBACKS.labels(source="oriane").inc()

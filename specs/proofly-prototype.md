@@ -2,201 +2,222 @@
 feature: proofly-prototype
 phase: converge
 status: done
+amendment: ux-ui-design-refresh
 ---
 
-# Proofly — review intelligence from text or image
+# Proofly — review intelligence from text, image, or link
 
 ## Interview
 
-**Q1.** Primary user input for the jury demo?
-- [x] A. Text **or** image (mutually exclusive per request) — recommended — matches brief
+**Q1.** Primary user input?
+- [x] A. Text, image, or URL (one per request) — recommended — matches shipped product
 - [ ] B. Text only
-- [ ] C. Text and image required together
 Answer: A
 
-**Q2.** What entities can users summarize?
-- [x] A. `product`, `event`, `bank`, `hotel` (enum) — recommended — demo story clarity
-- [ ] B. Free-form tags only
+**Q2.** Entity coverage?
+- [x] A. Ten `category` values (product … destination) — recommended
+- [ ] B. Original four-type enum only
 Answer: A
 
-**Q3.** Where do reviews come from?
-- [x] A. Tavily web search (text pages + video URLs), with Oriane metadata enrichment — recommended — `.env` has Tavily configured
-- [ ] B. Oriane only
+**Q3.** Review signals?
+- [x] A. Tavily (text + video URLs) + Oriane social/video + optional Nebius synthesis — recommended
+- [ ] B. Tavily only
 Answer: A
 
-**Q4.** Image-only input when no vision API is configured?
-- [x] A. Require optional `text_hint` OR degrade with entity-scoped generic query + `image_query_inferred: true` — recommended — keeps asyncio pipeline alive
-- [ ] B. Hard error
+**Q4.** UX north star for this amendment?
+- [x] A. **Trust-first review hub** — score + AI rollup + filterable source grid (Nike / Klook / Fresha patterns) — recommended — DESIGN
+- [ ] B. Keep current Streamlit dump layout, polish colors only
+- [ ] C. Marketing landing page + separate results app
 Answer: A
 
-**Q5.** Summary generation in skeleton?
-- [x] A. Tavily `answer` + extractive themes from snippets (no extra LLM) — recommended — token-efficient; Langfuse traces pipeline
-- [ ] B. Full LLM rewrite
+**Q5.** Where should search live?
+- [x] A. Persistent left sidebar + results canvas (current skeleton, refined) — recommended
+- [ ] B. Top search bar only (Google-style)
+- [ ] C. Wizard steps (input → loading → results)
 Answer: A
 
-**Q6.** Tavily integration surface?
-- [x] A. Tavily HTTP API primary; MCP URL in config for parity with Cursor MCP — recommended — backend runs outside MCP host
-- [ ] B. MCP-only from FastAPI
+**Q6.** Degraded / fixture mode visibility?
+- [x] A. Inline **trust banner** + per-source badges (not log-only) — recommended — QA + DESIGN
+- [ ] B. Hide degradation from users
 Answer: A
 
-_(Prior interview: Mobbin layout reference, fixture fallbacks, Prometheus/logs/Langfuse — still apply to prototype shell.)_
+_(Prior interview: fallbacks, Langfuse, MCP vs HTTP — still apply.)_
 
-## Council vote
+## Council vote (UX amendment)
 
 | Decision | SWE | AI | QA | DESIGN | Result |
 |---|---|---|---|---|---|
-| Q1 Text or image | A | N/A | A | A | ADOPT A — MULTIPLE |
-| Q2 Entity enum | A | N/A | A | A | ADOPT A — MULTIPLE |
-| Q3 Tavily + Oriane | A | A | A | A | ADOPT A — MULTIPLE |
-| Q4 Image degrade path | A | A | A | A | ADOPT A — MULTIPLE |
-| Q5 Extractive summary | A | A | A | A | ADOPT A — MULTIPLE |
-| Q6 HTTP + MCP config | A | N/A | A | A | ADOPT A — MULTIPLE |
+| Q4 Trust-first hub | A | A | A | A | ADOPT A — MULTIPLE |
+| Q5 Sidebar + canvas | A | N/A | A | A | ADOPT A — MULTIPLE |
+| Q6 Trust banner | A | A | A | A | ADOPT A — MULTIPLE |
 
-Cross-examination: pivot extends Proofly from feed cards to **review summary** while keeping Mobbin shell and Oriane substance. AI: max 2 Tavily calls/request (`text`, `video`-biased), monitor via Langfuse + latency histogram. Dissent: none.
+**DESIGN dissent (recorded, not adopted):** C — a separate marketing site duplicates Streamlit; defer.
+
+**Cross-examination:** DESIGN leads this pass. SWE confirms no new API fields required for v1 UI; optional `star_histogram` later. AI: keep Nebius rollup visually distinct from extractive (Nike “What reviewers say” pattern). QA: empty, loading, degraded, and filter-zero states must be specified.
 
 ## Summary
 
-Proofly accepts **text or image** plus an **entity type** (product, event, bank, hotel), searches **text and video** review signals via **Tavily**, enriches with **Oriane** metadata, applies a **Mobbin** summary layout reference, and returns **aggregated feedback** (sentiment skew, themes, pros/cons, sources). FastAPI + asyncio + fallbacks; Streamlit shows the jury-facing summary; Prometheus, logs, and Langfuse unchanged.
+Proofly accepts **text, image, or URL** plus **category**, aggregates **Tavily + Oriane** (and **Nebius** when configured), and renders a review summary in Streamlit. This amendment specifies a **senior UX/UI refresh**: clearer hierarchy, trust signals, and scannable sources—without changing the FastAPI contract.
 
-## Problem
+## Problem (UX)
 
-People check products, events, banks, and hotels across scattered text reviews and video takes. There is no single flow from a name or photo to trustworthy, source-typed feedback in a UI pattern worth demoing.
+The results view grew feature-complete but **reads as a long vertical report**: metrics, summary, Q&A, maps, quotes, and combined cards compete for attention; degradation is invisible unless you know logs; empty and loading states do not match the quality of the suggestion cards on the home canvas.
 
-## Goals
+## Goals (UX)
 
-- One flow: text **or** image → multi-source review search → summary feedback → Mobbin-styled prototype view
-- Tavily-powered discovery across web text and video URLs
-- Entity-aware query templates for product / event / bank / hotel
-- Demo-safe fallbacks when Tavily, Mobbin, or Oriane fail
+- **Glanceable verdict** — sentiment, source counts, and AI vs extractive summary in one hero band (Nike / Klaviyo reference).
+- **Trust & transparency** — degraded/fixture banner, provider badges, “how this was built” microcopy.
+- **Scannable evidence** — Klook-style filter chips + Fresha-style sidebar stats on wide layout; card grid unchanged underneath.
+- **Focused Q&A** — user question in a dedicated callout, not buried below the fold.
+- **Layout accent** — use `reference.pattern` / accent from API to tint hero border and primary CTA where present.
 
-## Non-goals
+## Non-goals (UX amendment)
 
-- Verified purchase review ingestion or bank-regulatory compliance claims
-- Full video transcription in v0 (link-level video sources only)
-- Storing user images permanently
-- Replacing human judgment for financial or medical decisions
+- Full custom React front end (stay on Streamlit for this slice)
+- Star histogram or verified-buyer badges (needs new backend aggregates)
+- Dark mode theming (optional later)
+- Replacing sidebar search with global command palette
 
-## Requirements
+## Requirements (baseline — shipped)
 
-- **R1.** `POST /api/v1/flows/reference-to-prototype` remains for feed demos (`topic`, optional `mobbin_screen_id`, `limit`).
-- **R2.** `POST /api/v1/flows/review-summary` MUST accept `entity_type` ∈ {`product`,`event`,`bank`,`hotel`}, `input_mode` ∈ {`text`,`image`}, and mode-specific fields: `text` (text mode) or `image_base64` with optional `text_hint` (image mode).
-- **R3.** The review pipeline MUST call Tavily (when `TAVILY_API_KEY` set) with entity-aware queries and classify hits as `text` or `video` by URL heuristic.
-- **R4.** The response MUST include `summary` with `headline`, `overall_sentiment`, `themes`, `pros`, `cons`, `text_source_count`, `video_source_count`, and `sources[]` (`kind`, `title`, `url`, `snippet`).
-- **R5.** When Tavily fails or is unconfigured, the system MUST return fixture review data, `degraded: true`, and list `tavily` in `degraded_sources`.
-- **R6.** Oriane SHOULD enrich entity metadata when configured; on failure, omit enrichment without failing the whole request.
-- **R7.** Mobbin reference for `review_summary` pattern SHOULD load when configured; else fixture layout.
-- **R8.** `GET /health`, `GET /metrics`, structured logs, optional Langfuse traces (`tavily.search`, `oriane.enrich`, `assemble.summary`) — unchanged baselines.
-- **R9.** Streamlit MUST support entity picker, text **or** image upload, and render summary + source lists.
-- **R10.** Tests MUST cover text-mode and image-mode (with hint) fixture paths and Tavily result parsing (fake payloads only).
+- **R1.** `POST /api/v1/flows/reference-to-prototype` — legacy feed demo.
+- **R2.** `POST /api/v1/flows/review-summary` — `category`, `input_mode` ∈ {`text`,`image`,`url`}, mode fields, optional `question`, optional `session_id` / `user_id`.
+- **R3.** Tavily when configured; URL heuristic for `text` vs `video` sources.
+- **R4.** `summary` + `sources` + `combined_results` + optional `place`, `presentation`, `question_answer`.
+- **R5.** Fixtures + `degraded` + `degraded_sources` on upstream failure.
+- **R6–R8.** Oriane, observability (Prometheus, logs, Langfuse).
+- **R9.** Streamlit: category, text/image/url, results.
+- **R10.** Tests: fake names only.
 
-## User / system scenarios
+## Requirements (UX amendment — new)
 
-- **S1.** Given text `"Grand Hyatt"` and `entity_type=hotel`, when the user runs review-summary, then Tavily hits include text and video URLs and the summary lists themes and source counts.
-- **S2.** Given an uploaded bank card image without hint, when vision is unavailable, then `image_query_inferred` is true and fixture or generic-query results still return a summary.
-- **S3.** Given Tavily down, when the user searches a product, then fixtures fill `summary` and `degraded` is true.
+- **R11.** **Design tokens** — centralize in one Streamlit CSS block: `--proofly-accent` (from `reference.accent_color` or `#5B5FEA`), neutrals `#0f172a` / `#64748b` / `#e2e8f0`, sentiment colors (reuse `SENTIMENT_COLORS`), 8px spacing scale, `border-radius: 12px` cards.
+- **R12.** **Hero band** — top of results: entity title (`query_label`), category chip, sentiment pill, 4 stat tiles (text/video/latency/AI vs extractive); max width 1200px centered.
+- **R13.** **AI summary module** — when `summary.ai_generated`: soft gradient panel + sparkle label “What reviewers say” + body copy (Nike pattern). When false: muted panel titled “Overview from sources” with Tavily/extractive caption (no fake AI chrome).
+- **R14.** **Trust banner** — when `degraded`: full-width `st.warning` with human copy listing `degraded_sources` and “Some data may be sample or incomplete.” When not degraded: optional slim success “Live sources connected.”
+- **R15.** **Layout (wide)** — two columns below hero: **main ~65%** (summary → Q&A → sources grid); **aside ~35%** (Fresha-style sticky card: sentiment repeat, provider counts, map link thumbnail, trust blurb). Collapse aside into main column below 900px (`st.columns` with order swap via CSS or single column on narrow).
+- **R16.** **Q&A block** — bordered card with question as H4, answer with left accent bar; only if both `question` and `question_answer` set.
+- **R17.** **Source filters** — move provider/type `segmented_control` into a **filter row** directly under “Review sources” with chip-style captions (Klook pills aesthetic via compact markdown/CSS); preserve current filter logic.
+- **R18.** **Loading** — replace generic spinner with stepped status (“Resolving query → Searching web & video → Synthesizing…”) using `st.status` while `httpx` runs.
+- **R19.** **Empty state** — keep suggestion cards; add one-line value prop under title; ensure sidebar CTA “Prove it” uses accent token.
+- **R20.** **Accessibility** — sentiment not color-only (include text label); chip contrast ≥ 4.5:1 on white; no critical info in color alone.
+
+## Design references (design intent)
+
+| Pattern | Reference | Apply to Proofly |
+|---|---|---|
+| AI rollup banner | Nike — “What reviewers say” | R13 Nebius summary |
+| Rating + histogram | Klaviyo / Codecademy | Future; stub space in aside (R15) |
+| Filter pills | Klook — photo/rating chips | R17 combined filters |
+| Trust sidebar | Fresha — “Reviews you can trust” | R15 aside trust blurb + degraded banner |
+| Media forward grid | Klook photo gallery | Keep 16:9 thumbs on video cards (existing) |
+
+Screens: Nike reviews PDP, Klaviyo review widget editor, Fresha reviews modal, Klook eSIM reviews tab.
+
+## User scenarios (UX)
+
+- **S4.** Given a successful hotel search, when results load, then the user sees hero sentiment + AI summary within one viewport without scrolling on 1440×900.
+- **S5.** Given `degraded: true`, when results render, then a trust banner names failed sources before summary text.
+- **S6.** Given combined results, when the user sets Provider=Oriane and Type=Video, then the grid updates and shows explicit zero-state copy if empty.
+- **S7.** Given an optional question, when the answer returns, then Q&A appears immediately below the summary hero, above maps and long lists.
 
 ## Constraints
 
-- Python 3.11+, FastAPI, Streamlit, httpx, prometheus-client, optional Langfuse
-- Tavily: `TAVILY_API_KEY`, optional `TAVILY_MCP_URL` / `TAVILY_MCP_MODE` for MCP bridge documentation
-- Max **2** Tavily HTTP calls per review request (general + video-biased)
-- p95 &lt; 6s with live Tavily; &lt; 2s on fixtures
-- `.env` at repo root; never commit secrets
-- Fake names only in tests
+- Streamlit 1.29+ (`segmented_control`, `st.status` if available; fallback spinner)
+- No new required API fields for R11–R20
+- Reuse `reference.accent_color` when `reference` present
+- Layout tokens fall back to the default accent when a reference color is absent
 
-## Acceptance
+## Acceptance (UX amendment)
 
-- `pytest backend/tests` passes
-- `POST /api/v1/flows/review-summary` with `{"entity_type":"hotel","input_mode":"text","text":"Riverside Inn"}` returns `summary` + `sources`
-- Streamlit: image or text path renders summary
-- `/metrics` exposes Tavily fallback counters
+- Manual: 1440px wide — hero + summary visible without scroll; degraded run shows banner.
+- Manual: filter chips + combined grid behave as today (no regression).
+- `pytest backend/tests` still passes (no API change required).
+- Optional: screenshot checklist in PR description (empty, success, degraded, filtered-empty).
 
 ## Assumptions
 
-- Tavily REST (`https://api.tavily.com/search`) is used from the backend; MCP URL is the same vendor for Cursor-side tooling.
-- Image understanding is hint-based until a vision provider is added.
-- Mobbin/Oriane HTTP adapters remain as implemented.
+- Streamlit remains the UI shell; CSS via `unsafe_allow_html` is acceptable for tokens and hero.
+- `reference_to_prototype` flow does not need this layout (review-summary only).
 
 ## Open questions
 
-- `TBD` (owner: team): wire Cursor Tavily MCP as optional sidecar — HTTP client is sufficient for jury
+- `TBD` (owner: DESIGN): persist user theme preference — defer
+- `TBD` (owner: SWE): `st.status` availability on deploy Streamlit version — fallback to spinner
 
-## Spec review
+## Spec review (UX pass)
 
-Added Tavily call budget (AI). Added `image_query_inferred` flag (QA). Added video URL heuristics (QA). Split legacy R1 from review flow R2–R10.
+Added R11–R20, design mapping, layout breakpoints, trust/degraded UX, loading steps. Removed jury-facing language. Synced input modes and categories with README.
 
 ## Plan
 
 ### Approach
 
-Add `review_orchestrator.py`: resolve query → parallel Tavily searches (async) + optional Oriane enrich + Mobbin `review_summary` layout → `ReviewSummaryResponse`. `clients/tavily.py` wraps REST. `pipeline/summarize.py` builds extractive summary from Tavily `answer` and snippets. Streamlit becomes dual-mode (reviews primary). Config loads `../.env` for monorepo runs.
+Refactor `frontend/streamlit_app.py` only: extract `inject_design_tokens(reference)`, `render_hero_band()`, `render_trust_banner()`, `render_summary_module()`, `render_qa_card()`, `render_results_aside()`; reorder existing blocks to match R15; widen CSS for hero and aside.
 
 ### Mapping
 
-| Spec | Design choice |
+| Spec | Location |
 |---|---|
-| R2 | `api/schemas.py`, `routes.py` |
-| R3–R5 | `clients/tavily.py`, `fallbacks/reviews.py` |
-| R4, R6–R7 | `pipeline/review_orchestrator.py`, `summarize.py` |
-| R8 | existing observability |
-| R9 | `frontend/streamlit_app.py` |
-| R10 | `tests/test_review_pipeline.py`, `test_api.py` |
+| R11–R14, R16–R19 | `frontend/streamlit_app.py` |
+| R15 layout | same — column split after hero |
+| R17 | existing filter controls — restyle |
+| R20 | token colors + labels on sentiment |
+| R12 accent | read `data["reference"]` |
 
-### Files and interfaces
+### Files
 
-- `backend/app/clients/tavily.py` — async search
-- `backend/app/pipeline/query_resolver.py` — text/image → search string
-- `backend/app/pipeline/summarize.py` — themes/pros/cons
-- `backend/app/pipeline/review_orchestrator.py`
-- `backend/app/fallbacks/reviews.py`
-- Update `config.py`, `schemas.py`, `routes.py`, `metrics.py`, `streamlit_app.py`, `.env.example`, `README.md`
-
-### Data and migrations
-
-None. Ephemeral; images processed in-memory only.
+- `frontend/streamlit_app.py` — primary
+- `specs/proofly-prototype.md` — this amendment
+- Optional: `README.md` — one sentence on UX layout (no screenshot required)
 
 ### Test strategy
 
-- Unit: URL classify, summarize fake Tavily JSON, query resolver
-- API: review-summary fixture mode
-- Manual: Streamlit text + image jury path
+- No new backend tests required
+- Manual matrix: text / url / image paths; degraded fixture run; filter none; history restore
 
 ### Risks
 
-| Risk | Detection | Mitigation |
-|---|---|---|
-| Tavily rate limits | 429 metrics | Backoff + fixture |
-| Image query too vague | low source count | `text_hint` + inferred flag |
-| Secret leakage | git scan | `.gitignore` `.env` |
+| Risk | Mitigation |
+|---|---|
+| Streamlit column order on mobile | Single-column fallback below hero |
+| CSS drift | One `PROOFLY_CSS` string, tokens only |
+| Long aside on short results | Hide empty aside sections |
 
 ## Tasks
 
-| Spec | Tasks |
-|---|---|
-| R2–R5, R8 | T005 |
-| R4, R6–R7 | T005 |
-| R9 | T006 |
-| R10 | T007 |
-| Docs | T008 |
+| ID | Task | Spec |
+|---|---|---|
+| T009 | Add design tokens + `inject_design_tokens()` | R11 |
+| T010 | Hero band + reorder metrics | R12 |
+| T011 | AI vs extractive summary modules | R13 |
+| T012 | Trust / degraded banner | R14, R6 |
+| T013 | Two-column layout + aside | R15, R20 |
+| T014 | Q&A card component | R16 |
+| T015 | Filter row styling + empty filter copy | R17, S6 |
+| T016 | `st.status` loading steps + fallback | R18 |
+| T017 | Empty state polish | R19 |
+| T018 | Manual acceptance pass + README blurb | Acceptance |
 
-- [x] **T001–T004** _(prior feed prototype skeleton)_
-- [x] **T005** Tavily client, review orchestrator, API route, config/metrics
-- [x] **T006** Streamlit text/image + entity UI
-- [x] **T007** Review tests (12 pytest total)
-- [x] **T008** README + `.env.example` Tavily vars
+- [x] **T001–T008** — review pipeline, API, tests, docs (prior converge)
+- [x] **T009–T018** — UX/UI design refresh (this amendment)
 
-## Converge
-
-### Traceability
+## Converge (prior baseline)
 
 | Spec | Proof | Result |
 |---|---|---|
-| R2–R5 | `test_review_summary_fixture_mode`, `test_review_flow_fixture_mode` | pass |
-| R9 | `frontend/streamlit_app.py` | pass |
+| R2–R5 | `test_review_summary_fixture_mode` | pass |
+| R9 | `streamlit_app.py` | pass |
 | R10 | `test_review_pipeline.py` | pass |
 
-### Verdict
+**Verdict (baseline):** `done` — API and pipeline match spec.
 
-`done` — spec matches review-summary flow with Tavily, text/image input, entity types product/event/bank/hotel.
+**Verdict (UX amendment):** `done` — T009–T018 implemented in `frontend/streamlit_app.py`.
 
-**Spec review (amendment pass):** none beyond Tavily MCP sidecar TBD.
+### Traceability (UX)
+
+| Spec | Proof | Result |
+|---|---|---|
+| R11–R20 | `frontend/streamlit_app.py` — tokens, hero, trust, layout, filters, loading | pass (manual) |
+| R9 | Streamlit review path | pass |
+| R10 | `pytest backend/tests` | pass |
