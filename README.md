@@ -1,12 +1,12 @@
 # Proofly
 
+https://github.com/user-attachments/assets/6c56dab7-c1bf-4ffd-ad20-9ce4a6e28f20
+
 **Proofly** turns **text, image, or link** input into **review intelligence** for **products, events, banks, hotels, restaurants, apps, movies, books, courses, destinations, and news / facts**. It recognizes uploaded images with **Nebius** vision models, classifies each search automatically, searches **text and video** signals with **Tavily**, collects **Instagram, TikTok, and YouTube** videos through **Oriane**, answers a **specific user question** with a Nebius research model, and renders the result in **Streamlit**. The backend is **FastAPI** + **asyncio**, with **Prometheus**, structured logs, upstream fallbacks, and optional **Langfuse** tracing.
 
 ## Why people would use it
 
 Before booking, buying, or attending, people skim scattered reviews and video takes. Proofly aggregates cross-format feedback in one request—from a hotel name, a pasted page, or a photo of a bank card (with an optional hint).
-
-<video src="assets/proofly-showcase.mp4" width="960" controls></video>
 
 ## How a search runs
 
@@ -121,7 +121,7 @@ New responses have a stable `run_id` and a `history_saved` flag. The API waits a
 |---|---|
 | `ORIANE_API_BASE_URL`, `ORIANE_API_KEY` | Content metadata and social video search |
 | `ORIANE_MAX_VIDEO_RESULTS`, `ORIANE_VIDEO_PROJECTION` | Video result cap (default 20) and projection (default `full`; retries `basic` if that call fails) |
-| `TAVILY_API_KEY`, `TAVILY_MCP_URL`, `TAVILY_MCP_MODE` | Review web/video search (HTTP from backend) |
+| `TAVILY_API_KEY` | Review web and video search |
 | `TAVILY_MAX_GENERAL_RESULTS`, `TAVILY_MAX_VIDEO_RESULTS` | Search caps (defaults 10 and 20) |
 | `NEBIUS_API_KEY`, `NEBIUS_BASE_URL`, `NEBIUS_VISION_MODEL`, `NEBIUS_RESEARCH_MODEL` | Image recognition, category labeling, review rollup, and grounded question answering. Research calls fall back to the vision model when `NEBIUS_RESEARCH_MODEL` is empty |
 | `GOOGLE_MAPS_API_KEY` | Places lookup, static map, and embed for place categories; a plain Maps link is returned without a key |

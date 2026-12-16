@@ -21,8 +21,6 @@ class Settings(BaseSettings):
     oriane_max_video_results: int = 20
     oriane_video_projection: str = "full"
     tavily_api_key: str | None = None
-    tavily_mcp_url: str | None = None
-    tavily_mcp_mode: str = "remote"
     tavily_api_base_url: str = "https://api.tavily.com"
     tavily_max_general_results: int = 10
     tavily_max_video_results: int = 20
