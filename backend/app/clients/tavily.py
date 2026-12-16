@@ -1,11 +1,12 @@
 import logging
+import time
 from typing import Any
 
 import httpx
 
 from app.config import Settings
 from app.observability import metrics
-from app.observability.langfuse import observation
+from app.observability.langfuse import finish_observation, observation
 
 logger = logging.getLogger(__name__)
 
@@ -58,18 +59,39 @@ async def search(
             as_type="tool",
             input={"query": query, "max_results": max_results},
         ) as obs:
+            started = time.perf_counter()
             timeout = max(float(settings.request_timeout_sec), 25.0)
-            resp = await client.post(url, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                resp = await client.post(url, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
+                    raise ValueError("tavily_search_payload")
+                rows = data.get("results", [])
+                valid = [
+                    row for row in rows
+                    if isinstance(row, dict)
+                    and all(
+                        row.get(key) is None or isinstance(row[key], str)
+                        for key in ("content", "snippet")
+                    )
+                ]
+                if rows and not valid:
+                    raise ValueError("tavily_search_rows")
+                data["results"] = valid
+            except Exception:
+                finish_observation(obs, started=started)
+                raise
             results = data.get("results") or []
             answer = str(data.get("answer") or "")
             try:
-                obs.update(
+                finish_observation(
+                    obs,
+                    started=started,
                     output={
                         "answer": answer[:500] if answer else None,
                         "result_count": len(results),
-                    }
+                    },
                 )
                 if answer:
                     with observation(

@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -7,7 +8,7 @@ import httpx
 from app.api.schemas import Category, PlaceInfo
 from app.config import Settings
 from app.observability import metrics
-from app.observability.langfuse import observation
+from app.observability.langfuse import finish_observation, observation
 
 logger = logging.getLogger(__name__)
 
@@ -106,14 +107,22 @@ async def fetch_place(
             as_type="tool",
             input={"query": query},
         ) as obs:
-            resp = await client.post(
-                url,
-                json={"textQuery": query, "pageSize": 1},
-                headers=headers,
-                timeout=settings.request_timeout_sec,
-            )
-            resp.raise_for_status()
-            place = parse_place(resp.json(), query=query, api_key=api_key)
+            started = time.perf_counter()
+            try:
+                resp = await client.post(
+                    url,
+                    json={"textQuery": query, "pageSize": 1},
+                    headers=headers,
+                    timeout=settings.request_timeout_sec,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("places", []), list):
+                    raise ValueError("gmaps_places_payload")
+            except Exception:
+                finish_observation(obs, started=started)
+                raise
+            place = parse_place(payload, query=query, api_key=api_key)
             if place is None:
                 place = place_link_fallback(query)
                 place = place.model_copy(
@@ -122,16 +131,15 @@ async def fetch_place(
                         "embed_url": _embed_url(api_key, place_id=None, query=query),
                     }
                 )
-            try:
-                obs.update(
-                    output={
-                        "name": place.name,
-                        "rating": place.rating,
-                        "fallback_only": place.name is None,
-                    }
-                )
-            except (AttributeError, TypeError, ValueError):
-                pass
+            finish_observation(
+                obs,
+                started=started,
+                output={
+                    "name": place.name,
+                    "rating": place.rating,
+                    "fallback_only": place.name is None,
+                },
+            )
             return place
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="gmaps").inc()

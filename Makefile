@@ -1,15 +1,19 @@
-.PHONY: install check pre-commit
+.PHONY: install check check-backend pre-commit
+
+PYTHON ?= bash "$(CURDIR)/scripts/precommit-python.sh"
 
 install:
-	python -m pip install -q -e ".[dev]"
+	$(PYTHON) -m pip install -q -e ".[dev]"
 
 pre-commit: install
-	pre-commit install
+	$(PYTHON) -m pre_commit install
 
-check: install
-	ruff check backend frontend
-	python -m mypy
-	python -m pytest -q
+check:
+	$(PYTHON) -m ruff check backend frontend
+	$(PYTHON) -m mypy
+	$(PYTHON) -m pytest -q
 
 check-backend:
-	cd backend && python -m pip install -q -e ".[dev]" && python -m mypy app tests && python -m pytest -q
+	cd backend && $(PYTHON) -m ruff check .
+	cd backend && $(PYTHON) -m mypy app tests
+	cd backend && $(PYTHON) -m pytest -q

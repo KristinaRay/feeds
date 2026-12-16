@@ -1,6 +1,7 @@
 from enum import StrEnum
+from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 
 class Category(StrEnum):
@@ -206,7 +207,9 @@ class ReviewSummary(BaseModel):
     ai_generated: bool = False
 
 
-class ReviewSummaryResponse(BaseModel):
+class CompactReviewResponse(BaseModel):
+    run_id: str = Field(default_factory=lambda: uuid4().hex)
+    history_saved: bool = False
     category: Category | None = None
     query_label: str
     image_query_inferred: bool
@@ -215,9 +218,6 @@ class ReviewSummaryResponse(BaseModel):
     question_answer: str | None = None
     summary: ReviewSummary
     sources: list[ReviewSource]
-    video_results: list[ReviewSource] = Field(default_factory=list)
-    combined_results: list[CombinedResultRow] = Field(default_factory=list)
-    links: list[ReviewSource]
     presentation: EntityPresentation
     place: PlaceInfo | None = None
     social_reach: SocialReach | None = None
@@ -227,3 +227,22 @@ class ReviewSummaryResponse(BaseModel):
     degraded_sources: list[str]
     latency_ms: float
     langfuse_trace_id: str | None = None
+    langfuse_trace_url: str | None = None
+
+
+class ReviewSummaryResponse(CompactReviewResponse):
+    """Legacy projections computed only when a caller requests the full response."""
+
+    @computed_field
+    def video_results(self) -> list[ReviewSource]:
+        return [source for source in self.sources if source.kind == "video"]
+
+    @computed_field
+    def combined_results(self) -> list[CombinedResultRow]:
+        from app.api.review_views import build_combined_results
+
+        return build_combined_results(self.sources)
+
+    @computed_field
+    def links(self) -> list[ReviewSource]:
+        return [source for source in self.sources if source.url]

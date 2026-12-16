@@ -1,0 +1,11 @@
+.venv
+.git
+.env
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+*.pyc
+assets
+frontend/.search_history.json
+*.db
