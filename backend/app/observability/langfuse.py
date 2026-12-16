@@ -1,8 +1,14 @@
+import asyncio
+import logging
+import threading
+import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from typing import Any, Literal
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 ObservationType = Literal[
     "span",
@@ -17,7 +23,8 @@ ObservationType = Literal[
 ]
 
 _client: Any = None
-_client_key: tuple[str, str, str] | None = None
+_client_key: tuple[str, ...] | None = None
+_client_lock = threading.Lock()
 
 
 class NoopSpan:
@@ -38,45 +45,73 @@ def _configured(settings: Settings) -> bool:
 
 
 def _shutdown_client(client: Any) -> None:
-    try:
+    # SDK shutdown drains the batch exporter; never flush on the request path.
+    with suppress(Exception):
         client.shutdown()
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
 
 
 def shutdown_langfuse() -> None:
     """Shut down the cached client and clear it so a later call can recreate it."""
-    global _client, _client_key
-    client = _client
-    _client = None
-    _client_key = None
-    if client is not None:
-        _shutdown_client(client)
+    with _client_lock:
+        _drop_client()
 
 
 def get_langfuse(settings: Settings) -> Any | None:
-    """Singleton Langfuse client per (public, secret, host) tuple."""
-    global _client, _client_key
+    """Async requests only read the client warmed by the lifespan worker."""
     if not _configured(settings):
         return None
-    public = settings.langfuse_public_key or ""
-    secret = settings.langfuse_secret_key or ""
-    host = settings.langfuse_host
-    key = (public, secret, host)
+    key = (
+        settings.langfuse_public_key or "",
+        settings.langfuse_secret_key or "",
+        settings.langfuse_host,
+        settings.langfuse_environment,
+        settings.langfuse_release,
+    )
+    if _client_key == key:
+        return _client
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # Startup, feedback workers and the offline evaluator can initialize the SDK.
+        with _client_lock:
+            return _initialize_client(key)
+    return None
+
+
+def _initialize_client(key: tuple[str, ...]) -> Any | None:
+    global _client, _client_key
+    public, secret, host, environment, release = key
     if _client is not None and _client_key != key:
-        previous = _client
-        _client = None
-        _client_key = None
-        _shutdown_client(previous)
+        _drop_client()
     if _client is None or _client_key != key:
         try:
             from langfuse import Langfuse
 
-            _client = Langfuse(public_key=public, secret_key=secret, host=host)
+            _client = Langfuse(
+                public_key=public,
+                secret_key=secret,
+                host=host,
+                environment=environment,
+                release=release,
+            )
             _client_key = key
-        except (ImportError, OSError, ValueError, TypeError, AttributeError):
+        except Exception:
+            logger.debug("langfuse_init_failed", exc_info=True)
             return None
     return _client
+
+
+def _drop_client() -> None:
+    """Shut the cached client and drop prompt objects tied to it."""
+    global _client, _client_key
+    previous = _client
+    _client = None
+    _client_key = None
+    if previous is not None:
+        _shutdown_client(previous)
+    from app.observability.prompt_sync import clear_prompt_cache
+
+    clear_prompt_cache()
 
 
 def redact_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -115,6 +150,43 @@ def usage_from_completion(data: dict[str, Any]) -> dict[str, int] | None:
     return details or None
 
 
+class _ObservationStack(ExitStack):
+    """Notify the SDK of application errors, but never let it replace or suppress them."""
+
+    def __exit__(self, *exc: Any) -> Literal[False]:
+        with suppress(Exception):
+            super().__exit__(*exc)
+        return False
+
+
+@contextmanager
+def _observe(
+    client: Any, *, attrs: dict[str, Any] | None = None, **kwargs: Any
+) -> Generator[Any, None, None]:
+    if client is None or isinstance(client, NoopSpan):
+        yield NoopSpan()
+        return
+    with _ObservationStack() as stack:
+        try:
+            if attrs is not None:
+                from langfuse import propagate_attributes
+
+                stack.enter_context(propagate_attributes(**attrs))
+            try:
+                ctx = client.start_as_current_observation(**kwargs)
+            except TypeError:
+                if "prompt" not in kwargs:
+                    raise
+                del kwargs["prompt"]
+                ctx = client.start_as_current_observation(**kwargs)
+            handle = stack.enter_context(ctx)
+        except Exception:
+            logger.debug("langfuse_observation_failed", exc_info=True)
+            stack.close()
+            handle = NoopSpan()
+        yield handle
+
+
 @contextmanager
 def pipeline_trace(
     settings: Settings,
@@ -132,17 +204,12 @@ def pipeline_trace(
         yield NoopSpan()
         return
 
-    try:
-        from langfuse import propagate_attributes as _pa
-    except ImportError:
-        yield NoopSpan()
-        return
-
     trace_tags = list(tags or [])
     trace_metadata = dict(metadata or {})
     if settings.langfuse_project:
         trace_tags.append(f"project:{settings.langfuse_project}")
         trace_metadata["langfuse_project"] = settings.langfuse_project
+    trace_metadata["release"] = settings.langfuse_release
     attrs: dict[str, Any] = {
         "trace_name": name,
         "tags": trace_tags,
@@ -152,13 +219,8 @@ def pipeline_trace(
         attrs["session_id"] = session_id
     if user_id:
         attrs["user_id"] = user_id
-    attrs_ctx = _pa(**attrs)
-
-    with attrs_ctx, lf.start_as_current_observation(
-        name=name, input=input or {}, metadata=trace_metadata
-    ) as root:
+    with _observe(lf, attrs=attrs, name=name, input=input or {}, metadata=trace_metadata) as root:
         yield root
-    lf.flush()
 
 
 def verify_langfuse(settings: Settings) -> str | None:
@@ -170,8 +232,22 @@ def verify_langfuse(settings: Settings) -> str | None:
         ok = lf.auth_check()
         project = settings.langfuse_project or "unknown"
         return f"ok project={project}" if ok else f"failed project={project}"
-    except (ImportError, OSError, ValueError, TypeError, AttributeError) as exc:
+    except Exception as exc:  # noqa: BLE001 - optional SDK auth probe
         return f"error {exc}"
+
+
+class _SafeObservation:
+    """Protect clients that call generation.update() directly."""
+
+    def __init__(self, handle: Any) -> None:
+        self._handle = handle
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+    def update(self, **fields: Any) -> "_SafeObservation":
+        update_trace(self._handle, **fields)
+        return self
 
 
 @contextmanager
@@ -184,12 +260,10 @@ def observation(
     metadata: dict[str, Any] | None = None,
     model: str | None = None,
     model_parameters: dict[str, Any] | None = None,
+    prompt: Any = None,
 ) -> Generator[Any, None, None]:
     """Child observation under the current OTel context (tool/generation/span)."""
     lf = get_langfuse(settings)
-    if lf is None:
-        yield NoopSpan()
-        return
     kwargs: dict[str, Any] = {
         "name": name,
         "as_type": as_type,
@@ -201,13 +275,10 @@ def observation(
         kwargs["model"] = model
     if model_parameters:
         kwargs["model_parameters"] = model_parameters
-    try:
-        ctx = lf.start_as_current_observation(**kwargs)
-    except (TypeError, ValueError, AttributeError):
-        yield NoopSpan()
-        return
-    with ctx as obs:
-        yield obs
+    if prompt is not None:
+        kwargs["prompt"] = prompt
+    with _observe(lf, **kwargs) as obs:
+        yield obs if isinstance(obs, NoopSpan) else _SafeObservation(obs)
 
 
 @contextmanager
@@ -218,26 +289,12 @@ def span(
     as_type: ObservationType = "span",
     **fields: Any,
 ) -> Generator[Any, None, None]:
-    if trace is None:
-        yield NoopSpan()
-        return
     metadata = {k: v for k, v in fields.items() if k not in {"input", "output", "as_type"}}
-    try:
-        ctx = trace.start_as_current_observation(
-            name=name,
-            as_type=as_type,
-            metadata=metadata or None,
-            input=fields.get("input"),
-        )
-    except AttributeError:
-        yield NoopSpan()
-        return
-    with ctx as s:
+    with _observe(
+        trace, name=name, as_type=as_type, metadata=metadata or None, input=fields.get("input")
+    ) as s:
         if fields.get("output") is not None:
-            try:
-                s.update(output=fields["output"])
-            except (AttributeError, TypeError, ValueError):
-                pass
+            update_trace(s, output=fields["output"])
         yield s
 
 
@@ -245,17 +302,15 @@ def update_trace(trace: Any, **fields: Any) -> None:
     """Set trace-level fields (e.g. output) on the root span."""
     if trace is None:
         return
-    try:
+    with suppress(Exception):
         trace.update(**fields)
-    except (AttributeError, TypeError, ValueError):
-        pass
 
 
 def trace_id_of(trace: Any) -> str | None:
-    if trace is None:
-        return None
-    tid = getattr(trace, "trace_id", None)
-    return str(tid) if tid else None
+    with suppress(Exception):
+        tid = getattr(trace, "trace_id", None)
+        return str(tid) if tid else None
+    return None
 
 
 def score_trace(
@@ -267,7 +322,88 @@ def score_trace(
 ) -> None:
     if trace is None:
         return
-    try:
+    with suppress(Exception):
         trace.score_trace(name=name, value=float(value), comment=comment)
-    except (AttributeError, TypeError, ValueError):
-        pass
+
+
+def mark_error(observation_handle: Any, message: str) -> None:
+    update_trace(observation_handle, level="ERROR", status_message=message)
+
+
+def set_observation_status(
+    observation_handle: Any,
+    *,
+    execution: str,
+    degradation: str,
+    message: str | None = None,
+) -> None:
+    update_trace(
+        observation_handle,
+        metadata={"execution_status": execution, "degradation_status": degradation},
+    )
+    if execution == "error":
+        mark_error(observation_handle, message or "error")
+
+
+def finish_observation(
+    observation_handle: Any,
+    *,
+    started: float,
+    output: Any = None,
+    metadata: dict[str, Any] | None = None,
+    usage_details: dict[str, int] | None = None,
+    cost_details: dict[str, float] | None = None,
+) -> None:
+    if observation_handle is None:
+        return
+    meta = dict(metadata or {})
+    meta["latency_seconds"] = round(time.perf_counter() - started, 6)
+    fields: dict[str, Any] = {"metadata": meta}
+    if output is not None:
+        fields["output"] = output
+    if usage_details is not None:
+        fields["usage_details"] = usage_details
+    if cost_details is not None:
+        fields["cost_details"] = cost_details
+    update_trace(observation_handle, **fields)
+
+
+def cost_details_for(settings: Settings, data: dict[str, Any]) -> dict[str, float] | None:
+    input_price = settings.nebius_input_usd_per_million
+    output_price = settings.nebius_output_usd_per_million
+    if input_price is None or output_price is None:
+        return None
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return None
+    return {
+        "input": prompt_tokens / 1_000_000 * input_price,
+        "output": completion_tokens / 1_000_000 * output_price,
+    }
+
+
+def trace_url(settings: Settings, trace_id: str | None) -> str | None:
+    if not trace_id or not settings.langfuse_project_id:
+        return None
+    host = settings.langfuse_host.rstrip("/")
+    return f"{host}/project/{settings.langfuse_project_id}/traces/{trace_id}"
+
+
+def record_feedback(settings: Settings, trace_id: str, useful: bool) -> bool:
+    client = get_langfuse(settings)
+    if client is None:
+        return False
+    try:
+        client.create_score(
+            name="user_feedback",
+            value=1.0 if useful else 0.0,
+            trace_id=trace_id,
+        )
+    except Exception:  # noqa: BLE001 - feedback must not fail a request
+        logger.warning("langfuse_feedback_failed", extra={"extra_fields": {"trace_id": trace_id}})
+        return False
+    return True

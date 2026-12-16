@@ -1,6 +1,8 @@
+import base64
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -9,67 +11,27 @@ from app.api.schemas import Category
 from app.config import Settings
 from app.observability import metrics
 from app.observability.langfuse import (
+    cost_details_for,
+    finish_observation,
     observation,
     redact_messages,
     usage_from_completion,
 )
+from app.observability.prompt_sync import prompt_generation_fields
+from app.prompts import (
+    CATEGORY_PROMPT,
+    QA_PROMPT,
+    SUMMARY_PROMPT,
+    VISION_PROMPT,
+    prompt_name_for_label,
+)
 
 logger = logging.getLogger(__name__)
 
-_CATEGORY_PROMPT = (
-    "Classify this review search.\n"
-    "Categories:\n"
-    "- product: a physical or consumer product\n"
-    "- event: a concert, conference, show, or other event\n"
-    "- bank: a bank, card, or banking service\n"
-    "- hotel: a hotel, inn, or lodging stay\n"
-    "- restaurant: a restaurant, cafe, or dining place\n"
-    "- app: a software application or mobile app\n"
-    "- movie: a film or movie\n"
-    "- book: a book or novel\n"
-    "- course: an online course or class\n"
-    "- destination: a city, country, or travel destination\n"
-    "- news: a news story, claim, or fact check\n"
-    "Use the name, link, hint, image label, and question together.\n"
-    "Choose the category of the thing being searched, not related source material.\n"
-    "A film title is a movie even when the film adapts a book.\n"
-    "A question about a film, sequel, cast, or director selects movie.\n"
-    "If the question names the kind of thing, such as hotel, movie, or restaurant, "
-    "use that category and set ambiguous to false.\n"
-    "Set ambiguous to true only when the query could reasonably be a search "
-    "for more than one kind of thing.\n"
-    "A short shared name with no clue, such as Dune alone, is ambiguous.\n"
-    'Return JSON only: {{"category": "<category>", "ambiguous": true}}.\n\n'
-    "Query:\n{query}"
-)
-
-_VISION_PROMPT = (
-    "Identify the {entity} shown in this image. Return JSON only: "
-    '{{"name": "<brand/product/place name or best short description>", '
-    '"details": "<one sentence of visible context such as model, location, or text '
-    'on the item>"}}. '
-    "No markdown, no extra keys."
-)
-
-_SUMMARY_PROMPT = (
-    "You synthesize an overall review report for this {entity} using ONLY the snippets "
-    "below (text pages and video descriptions). Do not invent facts. "
-    "Return JSON only:\n"
-    '{{"overall_review": "<4-6 sentences covering consensus, split views, and who it suits>", '
-    '"overall_sentiment": "positive|negative|mixed", '
-    '"themes": ["<up to 5 short theme labels>"], '
-    '"pros": ["<up to 4 concrete pros>"], "cons": ["<up to 4 concrete cons>"]}}\n\n'
-    "Entity: {label}\n"
-    "Snippets ({count}):\n{context}"
-)
-
-_QA_PROMPT = (
-    "You answer one user question about a {entity} using only the review snippets below. "
-    "Be concise (2-3 sentences), cite the strongest signal, and say when evidence is thin.\n\n"
-    "Entity: {label}\n"
-    "Question: {question}\n\n"
-    "Snippets:\n{context}"
-)
+_CATEGORY_PROMPT = CATEGORY_PROMPT
+_VISION_PROMPT = VISION_PROMPT
+_SUMMARY_PROMPT = SUMMARY_PROMPT
+_QA_PROMPT = QA_PROMPT
 
 
 def _configured(settings: Settings) -> bool:
@@ -106,7 +68,14 @@ async def _chat(
         payload["reasoning_effort"] = "none"
         payload["chat_template_kwargs"] = {"thinking": False}
     headers = {"Authorization": f"Bearer {settings.nebius_api_key}"}
-    gen_meta = {"prompt_template": prompt_label} if prompt_label else None
+    gen_meta: dict[str, Any] = {"release": settings.langfuse_release}
+    if prompt_label:
+        gen_meta["prompt_template"] = prompt_label
+    prompt_name = prompt_name_for_label(prompt_label)
+    prompt_obj = None
+    if prompt_name:
+        linked, prompt_obj = prompt_generation_fields(settings, prompt_name)
+        gen_meta.update(linked)
     try:
         with observation(
             settings,
@@ -120,19 +89,30 @@ async def _chat(
                 "temperature": 0.2,
                 "disable_thinking": disable_thinking,
             },
+            prompt=prompt_obj,
         ) as gen:
-            resp = await client.post(
-                url, json=payload, headers=headers, timeout=settings.request_timeout_sec
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            content = str(data["choices"][0]["message"]["content"] or "")
-            usage = usage_from_completion(data)
+            started = time.perf_counter()
             try:
-                gen.update(output=content, usage_details=usage)
-            except (AttributeError, TypeError, ValueError):
-                pass
-            return content
+                resp = await client.post(
+                    url, json=payload, headers=headers, timeout=settings.request_timeout_sec
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise ValueError("nebius_message_content")
+                finish_observation(
+                    gen,
+                    started=started,
+                    output=content,
+                    metadata=gen_meta,
+                    usage_details=usage_from_completion(data),
+                    cost_details=cost_details_for(settings, data),
+                )
+                return content
+            except Exception:
+                finish_observation(gen, started=started, metadata=gen_meta)
+                raise
     except Exception as exc:
         metrics.UPSTREAM_ERRORS.labels(source="nebius").inc()
         logger.warning(
@@ -210,6 +190,36 @@ async def classify_category(
     return parse_category_choice(raw)
 
 
+def _strip_data_url(image_base64: str) -> str:
+    raw = (image_base64 or "").strip()
+    if raw.startswith("data:") and "," in raw:
+        return raw.split(",", 1)[1].strip()
+    return raw
+
+
+def _sniff_image_mime(image_bytes: bytes) -> str | None:
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"GIF87a") or image_bytes.startswith(b"GIF89a"):
+        return "image/gif"
+    if len(image_bytes) >= 12 and image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_data_url(image_base64: str) -> str:
+    """Build a data URL whose MIME type matches the decoded image bytes."""
+    payload = _strip_data_url(image_base64)
+    try:
+        decoded = base64.b64decode(payload, validate=False)
+    except (ValueError, TypeError):
+        decoded = b""
+    mime = _sniff_image_mime(decoded) or "image/jpeg"
+    return f"data:{mime};base64,{payload}"
+
+
 def parse_vision_label(raw: str, *, category: str) -> str | None:
     """Extract the entity name from a vision-model JSON-ish reply."""
     text = (raw or "").strip()
@@ -229,7 +239,11 @@ def parse_vision_label(raw: str, *, category: str) -> str | None:
     if name:
         return name[:200]
     cleaned = text.strip("`").splitlines()[0].strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").strip()
     if not cleaned or cleaned.lower() in {"unknown", "none", "n/a"}:
+        return None
+    if cleaned.startswith("{") or cleaned.startswith("["):
         return None
     return cleaned[:200]
 
@@ -254,7 +268,7 @@ async def describe_image(
                 {"type": "text", "text": prompt},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"},
+                    "image_url": {"url": image_data_url(image_base64)},
                 },
             ],
         }
@@ -265,6 +279,7 @@ async def describe_image(
         model=model,
         messages=messages,
         max_tokens=150,
+        disable_thinking=True,
         generation_name="nebius.vision",
         prompt_label="vision",
     )
@@ -280,21 +295,22 @@ def parse_review_summary(raw: str) -> dict[str, Any] | None:
         data = json.loads(match.group(0))
     except (ValueError, TypeError):
         return None
-    overall = str(data.get("overall_review") or "").strip()
-    if not overall:
+    overall = data.get("overall_review")
+    if not isinstance(overall, str) or not overall.strip():
         return None
     sentiment = str(data.get("overall_sentiment") or "mixed").lower()
     if sentiment not in {"positive", "negative", "mixed"}:
         sentiment = "mixed"
-    themes = [str(t) for t in (data.get("themes") or []) if t][:5]
-    pros = [str(p) for p in (data.get("pros") or []) if p][:4]
-    cons = [str(c) for c in (data.get("cons") or []) if c][:4]
+    sections = {}
+    for key, limit in (("themes", 5), ("pros", 4), ("cons", 4)):
+        items = data.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            return None
+        sections[key] = [item.strip() for item in items if item.strip()][:limit]
     return {
-        "overall_review": overall[:1200],
+        "overall_review": overall.strip()[:1200],
         "overall_sentiment": sentiment,
-        "themes": themes,
-        "pros": pros,
-        "cons": cons,
+        **sections,
     }
 
 

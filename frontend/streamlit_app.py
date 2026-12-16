@@ -1,7 +1,6 @@
 """Proofly — text, image, or link → review search → review intelligence."""
 
 import base64
-import json
 import logging
 import os
 import re
@@ -16,11 +15,15 @@ import httpx
 import streamlit as st
 import streamlit.components.v1 as components
 
+from feedback_client import send_feedback
+from history_state import SearchHistory
+
 logger = logging.getLogger(__name__)
 
 API_URL = os.getenv("PROOFLY_API_URL", "http://127.0.0.1:8000").rstrip("/")
-HISTORY_PATH = Path(__file__).resolve().parent / ".search_history.json"
-HISTORY_LIMIT = 15
+HISTORY_PATH = Path(
+    os.getenv("PROOFLY_HISTORY_PATH") or Path(__file__).resolve().parent / ".search_history.json"
+)
 
 CATEGORY_LABELS = {
     "news": "news / facts",
@@ -36,7 +39,7 @@ SUGGESTIONS = [
         "url": "",
         "text_hint": "",
         "question": "Is it good for kids?",
-        "blurb": "Text search for a family-friendly hotel stay.",
+        "blurb": "Check whether this stay works for a family trip.",
     },
     {
         "id": "restaurant-url",
@@ -47,7 +50,7 @@ SUGGESTIONS = [
         "url": "https://www.yelp.com/biz/blue-finch-bistro-portland",
         "text_hint": "",
         "question": "Is it worth the wait?",
-        "blurb": "Paste a restaurant page and ask about the wait.",
+        "blurb": "Check whether the wait is worth it.",
     },
     {
         "id": "movie-image",
@@ -58,7 +61,7 @@ SUGGESTIONS = [
         "url": "",
         "text_hint": "Dune: Part Two",
         "question": "Is it better than the first film?",
-        "blurb": "Try an image search with a movie title hint.",
+        "blurb": "Check how it compares with the first film.",
         "image_title": "DUNE",
         "image_subtitle": "PART TWO",
     },
@@ -78,13 +81,17 @@ PROVIDER_STYLE = {
 KIND_STYLE = {
     "text": ("Text review", "#334155", "#f1f5f9"),
     "video": ("Video", "#0f766e", "#ccfbf1"),
-    "metadata": ("Metadata", "#9a6700", "#fff8c5"),
 }
+DISPLAY_KINDS = {"text", "video"}
 
 
 def category_label(value: object) -> str:
     text = str(value or "")
     return CATEGORY_LABELS.get(text, text)
+
+
+def input_mode_label(mode: object) -> str:
+    return {"text": "Text", "image": "Photo", "url": "Link"}.get(str(mode or ""), str(mode or ""))
 
 
 _INVENTED_REVIEWS = {
@@ -113,12 +120,33 @@ def real_review(item: dict) -> bool:
 
 
 def invented_only_sources(data: dict) -> bool:
-    sources = [row for row in (data.get("sources") or []) if isinstance(row, dict)]
+    rows = data.get("sources") or data.get("combined_results") or []
+    sources = [row for row in rows if isinstance(row, dict)]
     return bool(sources) and all(invented_source(row) for row in sources)
 
 
-def summary_for_display(data: dict) -> dict:
+def display_rows(data: dict) -> list[dict]:
+    """Prefer canonical sources, accepting older history with only display rows."""
+    rows = data.get("sources") or data.get("combined_results") or []
+    return [
+        {
+            **row,
+            "detail": row.get("snippet") or row.get("detail"),
+            "tags": row.get("hashtags") or row.get("tags") or [],
+        }
+        for row in rows
+        if isinstance(row, dict)
+        and not invented_source(row)
+        and (row.get("kind") or "").lower() in DISPLAY_KINDS
+    ]
+
+
+def summary_for_display(data: dict, rows: list[dict]) -> dict:
     summary = dict(data.get("summary") or {})
+    for kind in DISPLAY_KINDS:
+        summary[f"{kind}_source_count"] = sum(row["kind"].lower() == kind for row in rows)
+    if not rows:
+        summary["overall_sentiment"] = "unavailable"
     if not invented_only_sources(data):
         return summary
     label = data.get("query_label") or "this search"
@@ -127,14 +155,11 @@ def summary_for_display(data: dict) -> dict:
         {
             "overall_review": text,
             "headline": text,
-            "overall_sentiment": "neutral",
             "themes": [],
             "pros": [],
             "cons": [],
             "top_positive": [],
             "top_negative": [],
-            "text_source_count": 0,
-            "video_source_count": 0,
             "ai_generated": False,
         }
     )
@@ -185,21 +210,27 @@ def inject_design_tokens(accent: str) -> None:
             max-width: 40rem;
             text-align: left;
         }}
-        .proofly-empty-copy {{
-            color: #334155;
+        [data-testid="stMain"] p.proofly-app-subtitle {{
+            color: var(--proofly-ink);
+            font-size: 1.2rem;
+            font-weight: 650;
+            line-height: 1.35;
         }}
-        .proofly-empty-copy-secondary {{
-            font-size: 0.98rem;
+        [data-testid="stMain"] p.proofly-empty-copy {{
+            color: #334155;
+            margin-top: 0.45rem;
+        }}
+        [data-testid="stMain"] p.proofly-empty-copy-secondary {{
             margin-top: 0.35rem;
         }}
-        .proofly-empty-kicker {{
+        [data-testid="stMain"] p.proofly-empty-kicker {{
             text-align: left;
-            color: var(--proofly-muted);
-            font-size: 0.8rem;
-            font-weight: 650;
-            letter-spacing: 0.04em;
-            text-transform: uppercase;
-            margin: 0.35rem 0 0;
+            color: var(--proofly-ink);
+            font-size: 1.05rem;
+            font-weight: 700;
+            letter-spacing: 0;
+            text-transform: none;
+            margin: 1.15rem 0 0.15rem;
         }}
         .proofly-hero,
         .proofly-ai-panel,
@@ -697,38 +728,42 @@ def sentiment_badge(score: object) -> tuple[str, str, str] | None:
             return None
     else:
         return None
-    if value >= 2:
-        return f"Positive · {value:.1f}", "#1a7f37", "#dafbe1"
-    if value > 0:
-        return f"Leaning positive · {value:.1f}", "#1a7f37", "#dafbe1"
-    if value < 0:
-        return f"Negative · {value:.1f}", "#cf222e", "#ffebe9"
-    return f"Neutral · {value:.1f}", "#57606a", "#f6f8fa"
+    if value >= 0.05:
+        return f"Positive · {value:.2f}", "#1a7f37", "#dafbe1"
+    if value <= -0.05:
+        return f"Negative · {value:.2f}", "#cf222e", "#ffebe9"
+    return f"Neutral · {value:.2f}", "#57606a", "#f6f8fa"
 
 
-def visible_degraded_sources(data: dict) -> list[str]:
-    names = [str(name) for name in (data.get("degraded_sources") or []) if name]
-    names = [name for name in names if name != "mobbin"]
-    combined = data.get("combined_results") or []
-    sources = data.get("sources") or []
-    has_oriane = any(
-        isinstance(row, dict) and (row.get("provider") or "").lower() == "oriane"
-        for row in [*combined, *sources]
-    )
-    if has_oriane:
-        names = [name for name in names if name not in {"oriane", "oriane_videos"}]
-    return names
-
-
-def render_trust_banner(data: dict) -> None:
-    names = visible_degraded_sources(data)
+def render_trust_banner(data: dict, summary: dict, rows: list[dict]) -> None:
+    names = [str(name) for name in data.get("degraded_sources") or [] if name]
+    messages = []
+    if not rows:
+        messages.append("No review sources were found.")
+    elif not summary.get("ai_generated"):
+        messages.append("This is an extractive overview, not an AI-generated summary.")
     if names:
-        st.warning(
-            f"Some sources were unavailable ({', '.join(names)}). "
-            "The report uses the sources that did load."
-        )
+        logger.warning("Degraded review services: %s", ", ".join(names))
+        labels = {
+            "tavily_general": "Tavily general search",
+            "tavily_video": "Tavily video search",
+            "oriane_videos": "Oriane videos",
+            "oriane_metadata": "Oriane metadata",
+            "oriane_projection": "Oriane (basic video details only)",
+            "nebius": "Nebius AI",
+            "gmaps": "Google Maps",
+        }
+        services = ", ".join(labels.get(name, name.title()) for name in names)
+        messages.append(f"Unavailable or partially available: {services}.")
+    elif data.get("degraded"):
+        messages.append("Some services were only partially available.")
+    if not rows or names or data.get("degraded"):
+        st.warning(" ".join(messages))
+    elif messages:
+        st.info(" ".join(messages))
     else:
-        st.success("Live sources connected — summary built from current web and video signals.")
+        unit = "source" if len(rows) == 1 else "sources"
+        st.success(f"AI summary based on {len(rows)} review {unit}.")
 
 
 def render_hero_band(data: dict, summary: dict) -> None:
@@ -737,6 +772,8 @@ def render_hero_band(data: dict, summary: dict) -> None:
     sentiment = (summary.get("overall_sentiment") or "mixed").lower()
     sent_color = SENTIMENT_COLORS.get(sentiment, "#57606a")
     ai_label = "AI synthesis" if summary.get("ai_generated") else "Source overview"
+    if not (summary.get("text_source_count") or summary.get("video_source_count")):
+        ai_label = "No review sources"
     category_chip = (
         f'<span class="proofly-chip" style="background:#eef2ff;color:#3730a3">{category}</span>'
         if category
@@ -786,17 +823,18 @@ def render_summary_module(summary: dict) -> None:
             f'<span class="proofly-theme">{escape(str(theme))}</span>' for theme in themes
         )
         themes_html = f'<div class="proofly-themes">{chips}</div>'
-    if summary.get("ai_generated"):
+    if not (summary.get("text_source_count") or summary.get("video_source_count")):
+        panel = "proofly-extractive-panel"
+        title = "Search overview"
+        note = "No review sources are available to verify this overview."
+    elif summary.get("ai_generated"):
         panel = "proofly-ai-panel"
         title = "✦ What reviewers say"
         note = "AI-generated summary from extracted snippets."
     else:
         panel = "proofly-extractive-panel"
         title = "Overview from sources"
-        note = (
-            "Extractive summary (Tavily overview + keyword signals). "
-            "Set Nebius keys for a full AI rollup."
-        )
+        note = "Extractive overview with local sentiment analysis and keyword extraction."
     st.markdown(
         f'<div class="{panel}">'
         f'<div class="proofly-panel-title">{title}</div>'
@@ -886,9 +924,8 @@ def render_results_aside(
         f"{oriane_n} Oriane</p>"
         f"{reach_line}"
         "<hr class='proofly-rule'>"
-        '<div class="proofly-aside-title">Reviews you can trust</div>'
-        '<p class="proofly-aside-meta">Aggregated from public web and social signals. '
-        "Always verify before booking, buying, or attending.</p>"
+        '<div class="proofly-aside-title">Before you decide</div>'
+        '<p class="proofly-aside-meta">Verify details before booking, buying, or attending.</p>'
         f"{place_html}</div></div>",
         unsafe_allow_html=True,
     )
@@ -1064,18 +1101,68 @@ def render_combined_card(row: dict) -> str:
     )
 
 
+def preview_all_sources(
+    rows: list[dict],
+    *,
+    limit: int = 6,
+    oriane_count: int = 3,
+) -> list[dict]:
+    """Put several Oriane videos on the first All / All page with Tavily videos."""
+    oriane_videos = [
+        row
+        for row in rows
+        if (row.get("provider") or "").lower() == "oriane"
+        and (row.get("kind") or "").lower() == "video"
+    ]
+    if not oriane_videos:
+        return rows
+    picked_oriane = oriane_videos[: min(oriane_count, limit)]
+    picked = {id(row) for row in picked_oriane}
+    tavily_videos = [
+        row
+        for row in rows
+        if id(row) not in picked
+        and (row.get("provider") or "").lower() == "tavily"
+        and (row.get("kind") or "").lower() == "video"
+    ]
+    room = max(0, limit - len(picked_oriane))
+    tavily_take = min(len(tavily_videos), 2 if room >= 2 else room)
+    picked_tavily = tavily_videos[:tavily_take]
+    picked.update(id(row) for row in picked_tavily)
+    front: list[dict] = []
+    oriane_left = list(picked_oriane)
+    tavily_left = list(picked_tavily)
+    while oriane_left or tavily_left:
+        if tavily_left:
+            front.append(tavily_left.pop(0))
+        if oriane_left:
+            front.append(oriane_left.pop(0))
+    for row in rows:
+        if len(front) >= limit:
+            break
+        if id(row) in picked:
+            continue
+        front.append(row)
+        picked.add(id(row))
+    return front + [row for row in rows if id(row) not in picked]
+
+
 def render_combined_sources(combined: list[dict]) -> None:
     if not combined:
         return
     section_heading("Review sources")
+    combined = [
+        row for row in combined if (row.get("kind") or "").lower() in DISPLAY_KINDS
+    ]
+    if not combined:
+        return
     tavily_n = sum(1 for row in combined if (row.get("provider") or "").lower() == "tavily")
     oriane_n = sum(1 for row in combined if (row.get("provider") or "").lower() == "oriane")
     text_n = sum(1 for row in combined if (row.get("kind") or "").lower() == "text")
     video_n = sum(1 for row in combined if (row.get("kind") or "").lower() == "video")
-    meta_n = sum(1 for row in combined if (row.get("kind") or "").lower() == "metadata")
     st.caption(
         f"{len(combined)} hits · {tavily_n} Tavily · {oriane_n} Oriane · "
-        f"{text_n} text · {video_n} video" + (f" · {meta_n} metadata" if meta_n else "")
+        f"{text_n} text · {video_n} video"
     )
     filter_cols = st.columns(2, gap="small")
     with filter_cols[0]:
@@ -1094,8 +1181,6 @@ def render_combined_sources(combined: list[dict]) -> None:
             kind_options.append("Text")
         if video_n:
             kind_options.append("Video")
-        if meta_n:
-            kind_options.append("Metadata")
         kind_choice = (
             st.segmented_control(
                 "Type",
@@ -1120,6 +1205,9 @@ def render_combined_sources(combined: list[dict]) -> None:
         st.info("No sources match this filter. Try All providers or a broader type.")
         return
 
+    if provider_choice == "All" and kind_choice == "All":
+        filtered = preview_all_sources(filtered)
+
     show_all = st.session_state.get("show_all_combined", False)
     visible_rows = filtered if show_all else filtered[:6]
     if visible_rows:
@@ -1137,25 +1225,14 @@ def render_combined_sources(combined: list[dict]) -> None:
 
 
 def render_main_results(data: dict) -> None:
-    summary = summary_for_display(data)
+    combined = display_rows(data)
+    summary = summary_for_display(data, combined)
     presentation = data.get("presentation") or {}
     place = data.get("place") or {}
-    combined = [
-        row
-        for row in (data.get("combined_results") or [])
-        if isinstance(row, dict) and not invented_source(row)
-    ]
     accent = accent_from_data(data)
     inject_design_tokens(accent)
 
-    degraded_names = visible_degraded_sources(data)
-    if degraded_names:
-        logger.warning(
-            "Degraded — fixtures or partial upstream: %s",
-            ", ".join(degraded_names),
-        )
-
-    render_trust_banner(data)
+    render_trust_banner(data, summary, combined)
 
     if data.get("vision_label"):
         st.success(f"Image recognized as: {data['vision_label']}")
@@ -1219,71 +1296,7 @@ def render_main_results(data: dict) -> None:
             with st.expander("Map embed"):
                 components.iframe(embed, height=400)
 
-
-def _history_fingerprint(entry: dict) -> tuple:
-    return (
-        (entry.get("label") or "").strip().lower(),
-        entry.get("category"),
-        entry.get("input_mode"),
-        (entry.get("question") or "").strip().lower(),
-        (entry.get("text") or "").strip().lower(),
-        (entry.get("url") or "").strip().lower(),
-        (entry.get("text_hint") or "").strip().lower(),
-    )
-
-
-def load_search_history() -> list[dict]:
-    if "search_history" in st.session_state:
-        return st.session_state["search_history"]
-    items: list[dict] = []
-    if HISTORY_PATH.exists():
-        try:
-            loaded = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                items = [item for item in loaded if isinstance(item, dict) and item.get("id")]
-        except (OSError, json.JSONDecodeError):
-            logger.warning("Could not read saved search history")
-    st.session_state["search_history"] = items
-    return items
-
-
-def save_search_history(items: list[dict]) -> None:
-    st.session_state["search_history"] = items
-    try:
-        HISTORY_PATH.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        logger.warning("Could not persist search history")
-
-
-def search_label(payload: dict, result: dict) -> str:
-    label = (result.get("query_label") or "").strip()
-    if label:
-        return label
-    for key in ("text", "text_hint", "url"):
-        value = (payload.get(key) or "").strip()
-        if value:
-            return value
-    return "Image search"
-
-
-def remember_search(payload: dict, result: dict) -> None:
-    entry = {
-        "id": uuid.uuid4().hex,
-        "label": search_label(payload, result),
-        "category": result.get("category") or payload.get("category"),
-        "input_mode": payload.get("input_mode"),
-        "question": payload.get("question") or "",
-        "text": payload.get("text") or "",
-        "url": payload.get("url") or "",
-        "text_hint": payload.get("text_hint") or "",
-        "searched_at": datetime.now().isoformat(timespec="seconds"),
-        "result": result,
-    }
-    fingerprint = _history_fingerprint(entry)
-    history = [item for item in load_search_history() if _history_fingerprint(item) != fingerprint]
-    history.insert(0, entry)
-    save_search_history(history[:HISTORY_LIMIT])
-    st.session_state["active_history_id"] = entry["id"]
+    render_trace_feedback(data)
 
 
 def relative_time(iso_value: str) -> str:
@@ -1291,7 +1304,8 @@ def relative_time(iso_value: str) -> str:
         then = datetime.fromisoformat(iso_value)
     except (TypeError, ValueError):
         return ""
-    seconds = max(0, int((datetime.now() - then).total_seconds()))
+    now = datetime.now(then.tzinfo) if then.tzinfo is not None else datetime.now()
+    seconds = max(0, int((now - then).total_seconds()))
     if seconds < 60:
         return "just now"
     if seconds < 3600:
@@ -1334,10 +1348,46 @@ def langfuse_session_id() -> str:
     return st.session_state[key]
 
 
+def langfuse_user_id() -> str:
+    key = "langfuse_user_id"
+    if key not in st.session_state:
+        st.session_state[key] = str(uuid.uuid4())
+    return st.session_state[key]
+
+
 def attach_observability_fields(payload: dict) -> dict:
     payload = dict(payload)
     payload["session_id"] = langfuse_session_id()
+    payload["user_id"] = langfuse_user_id()
     return payload
+
+
+def render_trace_feedback(data: dict) -> None:
+    trace_id = data.get("langfuse_trace_id")
+    trace_url = data.get("langfuse_trace_url")
+    if isinstance(trace_url, str) and trace_url:
+        st.link_button("View trace", trace_url)
+    elif isinstance(trace_id, str) and trace_id:
+        st.caption(f"Trace {trace_id}")
+    if not isinstance(trace_id, str) or not trace_id:
+        return
+    choice_key = f"feedback-{trace_id}"
+    choice = st.session_state.get(choice_key)
+    if choice == "useful":
+        st.caption("Marked useful")
+        return
+    if choice == "not_useful":
+        st.caption("Marked not useful")
+        return
+    useful_col, unused_col = st.columns(2)
+    useful = useful_col.button("Useful", key=f"{choice_key}-useful")
+    not_useful = unused_col.button("Not useful", key=f"{choice_key}-not")
+    if useful or not_useful:
+        if send_feedback(API_URL, trace_id, useful):
+            st.session_state[choice_key] = "useful" if useful else "not_useful"
+            st.rerun()
+        else:
+            st.warning("Feedback was not confirmed. Please try again.")
 
 
 def suggestion_payload(suggestion: dict) -> dict:
@@ -1361,7 +1411,7 @@ def suggestion_payload(suggestion: dict) -> dict:
     return payload
 
 
-def run_review_search(payload: dict) -> bool:
+def run_review_search(payload: dict, history: SearchHistory) -> bool:
     st.session_state["show_all_combined"] = False
     payload = attach_observability_fields(payload)
     status_factory = getattr(st, "status", None)
@@ -1378,6 +1428,7 @@ def run_review_search(payload: dict) -> bool:
                 st.write("Searching text and video sources…")
             resp = httpx.post(
                 f"{API_URL}/api/v1/flows/review-summary",
+                params={"compact": "true"},
                 json=payload,
                 timeout=60.0,
             )
@@ -1386,7 +1437,7 @@ def run_review_search(payload: dict) -> bool:
             resp.raise_for_status()
             result = resp.json()
             st.session_state["review"] = result
-            remember_search(payload, result)
+            history.remember(payload, result)
             if callable(status_factory) and hasattr(status_ctx, "update"):
                 status_ctx.update(label="Review ready", state="complete", expanded=False)
             return True
@@ -1417,7 +1468,7 @@ def render_empty_results() -> None:
         '<p class="proofly-empty-copy proofly-empty-copy-secondary">'
         "Choose <strong>text</strong>, <strong>image</strong>, or <strong>url</strong>, "
         "optionally ask a question, then <strong>Prove it</strong>.</p>"
-        '<p class="proofly-empty-kicker">Or try one of these searches</p>',
+        '<p class="proofly-empty-kicker">Start with an example</p>',
         unsafe_allow_html=True,
     )
     cols = st.columns(3, gap="small")
@@ -1425,13 +1476,14 @@ def render_empty_results() -> None:
         with col:
             st.markdown('<div class="proofly-suggest"></div>', unsafe_allow_html=True)
             with st.container(border=True):
-                st.caption(f"{category_label(suggestion['category'])} · {suggestion['input_mode']}")
+                kind = category_label(suggestion["category"]).title()
+                st.caption(f"{kind} · {input_mode_label(suggestion['input_mode'])}")
                 st.markdown(f"**{suggestion['title']}**")
                 st.write(suggestion["blurb"])
                 if suggestion.get("question"):
                     st.caption(f"“{suggestion['question']}”")
                 if st.button(
-                    "Try this",
+                    "Run example",
                     key=f"suggestion-{suggestion['id']}",
                     width="stretch",
                 ):
@@ -1450,13 +1502,14 @@ def apply_pending_form() -> None:
     st.session_state["search_question"] = pending.get("question") or ""
 
 
-def restore_history_item(item: dict) -> None:
-    result = item.get("result")
-    if not isinstance(result, dict):
+def restore_history_item(history: SearchHistory, item: dict) -> None:
+    result = history.restore(item)
+    if result is None:
+        st.error("Could not load this search. Please try again.")
         return
+    st.session_state.pop("search_error", None)
     st.session_state["review"] = result
     st.session_state["show_all_combined"] = False
-    st.session_state["active_history_id"] = item.get("id")
     st.session_state["pending_form"] = {
         "category": item.get("category"),
         "input_mode": item.get("input_mode"),
@@ -1468,29 +1521,33 @@ def restore_history_item(item: dict) -> None:
     st.rerun()
 
 
-def render_recent_searches() -> None:
+def render_recent_searches(history: SearchHistory) -> None:
     st.markdown("### Recent searches")
-    history = load_search_history()
-    if not history:
+    if not history.remote_available:
+        st.caption("Remote history unavailable. Showing local and cached searches.")
+    if history.local_error:
+        st.warning(history.local_error)
+    items = history.items
+    if not items:
         st.caption("Searches you run will show up here.")
         return
-    active_id = st.session_state.get("active_history_id")
-    for item in history:
+    for item in items:
         label = (item.get("label") or "Search").strip() or "Search"
         if len(label) > 34:
             label = label[:33].rstrip() + "…"
         clicked = st.button(
             label,
             key=f"history-{item['id']}",
-            type="primary" if item.get("id") == active_id else "secondary",
+            type="primary" if item["id"] == history.active_id else "secondary",
             width="stretch",
         )
         meta = " · ".join(
             part
             for part in (
                 category_label(item.get("category")) if item.get("category") else "",
-                item.get("input_mode"),
+                input_mode_label(item.get("input_mode")) if item.get("input_mode") else "",
                 relative_time(item.get("searched_at") or ""),
+                "Local only" if (item.get("result") or {}).get("history_saved") is False else "",
             )
             if part
         )
@@ -1499,11 +1556,12 @@ def render_recent_searches() -> None:
         if meta:
             st.caption(meta)
         if clicked:
-            restore_history_item(item)
+            restore_history_item(history, item)
     if st.button("Clear history", key="clear_search_history", width="stretch"):
-        save_search_history([])
-        st.session_state.pop("active_history_id", None)
-        st.rerun()
+        if history.clear():
+            st.rerun()
+        else:
+            st.error(history.clear_error or history.local_error)
 
 
 st.set_page_config(
@@ -1512,7 +1570,10 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-load_search_history()
+if "history" not in st.session_state:
+    st.session_state["history"] = SearchHistory(API_URL, HISTORY_PATH)
+history = st.session_state["history"]
+history.refresh()
 apply_pending_form()
 if "search_input_mode" not in st.session_state:
     st.session_state["search_input_mode"] = "text"
@@ -1528,7 +1589,11 @@ if "search_question" not in st.session_state:
 with st.sidebar:
     st.header("Search")
     input_mode = st.radio(
-        "Input", ["text", "image", "url"], horizontal=True, key="search_input_mode"
+        "Search by",
+        ["text", "image", "url"],
+        horizontal=True,
+        key="search_input_mode",
+        format_func=input_mode_label,
     )
     text_val = ""
     text_hint = ""
@@ -1543,10 +1608,10 @@ with st.sidebar:
             key="search_url",
         )
     else:
-        upload = st.file_uploader("Image", type=["png", "jpg", "jpeg", "webp"])
+        upload = st.file_uploader("Photo", type=["png", "jpg", "jpeg", "webp"])
         text_hint = st.text_input(
-            "Hint (optional)",
-            placeholder="Name on card / logo text",
+            "Words in the photo (optional)",
+            placeholder="Name, title, or logo text",
             key="search_hint",
         )
         if upload is not None:
@@ -1554,7 +1619,7 @@ with st.sidebar:
             st.image(upload, caption="Input", width="stretch")
 
     question = st.text_input(
-        "Your question (optional)",
+        "Question (optional)",
         placeholder="e.g. Is it good for kids? Worth the fee?",
         key="search_question",
     )
@@ -1572,23 +1637,23 @@ with st.sidebar:
                 payload["text_hint"] = text_hint.strip()
         if question.strip():
             payload["question"] = question.strip()
-        run_review_search(payload)
+        run_review_search(payload, history)
 
     pending_payload = st.session_state.pop("pending_run_payload", None)
     if pending_payload:
         st.session_state.pop("search_error", None)
-        run_review_search(pending_payload)
+        run_review_search(pending_payload, history)
 
     if st.session_state.get("search_error"):
         st.error(st.session_state["search_error"])
 
     st.divider()
-    render_recent_searches()
+    render_recent_searches(history)
 
 inject_design_tokens(DEFAULT_ACCENT)
 st.title("Proofly")
 st.markdown(
-    '<p class="proofly-app-subtitle">Reviews from across the web &amp; video—in one summary</p>',
+    '<p class="proofly-app-subtitle">Reviews from the web and video, in one summary</p>',
     unsafe_allow_html=True,
 )
 

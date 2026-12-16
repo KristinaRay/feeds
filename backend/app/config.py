@@ -1,6 +1,7 @@
 import os
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILES: tuple[str, ...] | None = (
@@ -35,7 +36,17 @@ class Settings(BaseSettings):
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
     langfuse_project: str | None = None
+    langfuse_project_id: str | None = None
+    langfuse_environment: str = "development"
+    langfuse_release: str = "0.1.0"
+    langfuse_prompt_sync: bool = True
+    nebius_input_usd_per_million: float | None = None
+    nebius_output_usd_per_million: float | None = None
+    version_tag: str | None = None
     request_timeout_sec: float = 8.0
+    # Reserve response/transport time inside Streamlit's 60-second read timeout.
+    review_timeout_sec: float = Field(default=50.0, gt=0, le=55)
+    database_url: str | None = None
 
 
 @lru_cache

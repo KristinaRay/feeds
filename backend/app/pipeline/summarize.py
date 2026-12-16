@@ -3,25 +3,30 @@ import json
 import logging
 import math
 import re
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
+from app.api.review_views import build_combined_results as build_combined_results
 from app.api.schemas import (
-    CombinedResultRow,
     ContentItem,
     EntityPresentation,
-    ReviewQuote,
     ReviewSource,
     ReviewSummary,
     SocialReach,
 )
 from app.clients.oriane import content_permalink
 from app.clients.tavily import classify_url
+from app.pipeline.evidence import answer_question_extractive as answer_question_extractive
+from app.pipeline.evidence import rank_sources as rank_sources
+from app.pipeline.review_signals import (
+    overall_sentiment,
+    review_keywords,
+    review_quotes,
+    score_text,
+    video_score,
+)
 
-_POS = ("great", "love", "excellent", "amazing", "recommend", "friendly", "clean", "fast")
-_NEG = ("bad", "terrible", "awful", "slow", "rude", "dirty", "scam", "avoid", "poor")
 _PRICE_RE = re.compile(r"(?:from\s+)?\$[\d,]+(?:\.\d{2})?(?:\s*/\s*\w+)?", re.I)
 _CONDITION_HINTS = ("cancellation", "refund", "terms", "fee", "deposit", "policy", "minimum")
 logger = logging.getLogger(__name__)
@@ -29,100 +34,6 @@ _TIKTOK_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-
-
-def score_text(text: str) -> float:
-    low = text.lower()
-    return float(sum(1 for w in _POS if w in low) - sum(1 for w in _NEG if w in low))
-
-
-def _sentiment_from_text(text: str) -> str:
-    score = score_text(text)
-    if score > 1:
-        return "positive"
-    if score < -1:
-        return "negative"
-    return "mixed"
-
-
-def _themes(snippets: list[str], limit: int = 5) -> list[str]:
-    buckets: dict[str, int] = {}
-    keys = (
-        ("service", ("service", "staff", "support", "helpful")),
-        ("value", ("price", "value", "fee", "cost", "cheap", "expensive", "worth")),
-        ("quality", ("quality", "clean", "comfort", "food", "durable")),
-        ("location", ("location", "convenient", "parking", "access", "nearby")),
-        ("atmosphere", ("atmosphere", "ambience", "vibe", "decor", "view", "cozy")),
-        ("wait times", ("wait", "queue", "delay", "booking", "reservation")),
-        ("ease of use", ("interface", "app", "intuitive", "setup", "ux", "bug", "crash")),
-        ("safety & trust", ("safe", "secure", "fraud", "trust", "reliable", "warranty")),
-        ("story & content", ("plot", "acting", "story", "characters", "writing", "ending")),
-        ("learning value", ("instructor", "curriculum", "lesson", "beginner", "advanced")),
-    )
-    blob = " ".join(snippets).lower()
-    for name, words in keys:
-        buckets[name] = sum(blob.count(w) for w in words)
-    ranked = sorted(buckets.items(), key=lambda x: x[1], reverse=True)
-    return [name for name, score in ranked if score > 0][:limit] or ["overall experience"]
-
-
-_STOPWORDS = {
-    "the", "a", "an", "is", "it", "for", "and", "or", "of", "to", "in", "on",
-    "does", "do", "are", "was", "how", "what", "with", "about", "any", "this",
-    "that", "good", "worth", "they",
-}
-
-
-def answer_question_extractive(
-    question: str,
-    sources: list[ReviewSource],
-    tavily_answer: str = "",
-) -> str | None:
-    """Pick the source snippet most relevant to the user's question."""
-    terms = {
-        w
-        for w in re.findall(r"[a-z0-9']+", question.lower())
-        if len(w) > 2 and w not in _STOPWORDS
-    }
-    candidates: list[tuple[int, str]] = []
-    if tavily_answer:
-        hit = sum(1 for t in terms if t in tavily_answer.lower())
-        candidates.append((hit + 1, tavily_answer.strip()[:280]))
-    for src in sources:
-        text = source_evidence(src)
-        if not text:
-            continue
-        hit = sum(1 for t in terms if t in text.lower())
-        candidates.append((hit, text[:280]))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    best_hits, best_text = candidates[0]
-    if not terms or best_hits == 0:
-        return None
-    return best_text
-
-
-def _quotes_from_sources(
-    sources: list[ReviewSource],
-    *,
-    positive: bool,
-    limit: int = 3,
-) -> list[ReviewQuote]:
-    ranked = sorted(sources, key=lambda s: s.sentiment_score, reverse=positive)
-    if positive:
-        ranked = [s for s in ranked if s.sentiment_score > 0]
-    else:
-        ranked = [s for s in ranked if s.sentiment_score < 0]
-        ranked.sort(key=lambda s: s.sentiment_score)
-
-    quotes: list[ReviewQuote] = []
-    for src in ranked[:limit]:
-        text = (src.snippet or src.title).strip()
-        quotes.append(
-            ReviewQuote(text=text[:280], source_title=src.title, url=src.url)
-        )
-    return quotes
 
 
 def extract_presentation(
@@ -252,7 +163,7 @@ def _as_int(value: object) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float):
+    if isinstance(value, float) and math.isfinite(value):
         return int(value)
     if isinstance(value, str) and value.strip().lstrip("-").isdigit():
         return int(value.strip())
@@ -262,12 +173,11 @@ def _as_int(value: object) -> int | None:
 def _as_float(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
-            return float(value)
-        except ValueError:
+            number = float(value)
+            return number if math.isfinite(number) else None
+        except (ValueError, OverflowError):
             return None
     return None
 
@@ -328,21 +238,6 @@ def _media_fields(row: dict[str, Any]) -> tuple[float | None, str | None]:
     return duration, (transcript[:280] or None)
 
 
-def _parse_published(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    text = value.strip()
-    for fmt in ("%a, %d %b %Y %H:%M:%S GMT",):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
 def source_evidence(src: ReviewSource) -> str:
     """Compact evidence line for summary and question answering."""
     parts = [src.title]
@@ -372,38 +267,6 @@ def evidence_lines(sources: list[ReviewSource], *, per_kind: int = 8) -> list[st
     if lines:
         return lines
     return [source_evidence(src) for src in sources[: per_kind * 2]]
-
-
-def rank_sources(sources: list[ReviewSource], *, label: str) -> list[ReviewSource]:
-    tokens = {word for word in re.findall(r"[a-z0-9]+", label.lower()) if len(word) > 2}
-    ranked: list[ReviewSource] = []
-    now = datetime.now(UTC)
-    for src in sources:
-        score = 0.0
-        if src.relevance_score is not None:
-            score += src.relevance_score * 12
-        if src.views_count:
-            score += math.log10(src.views_count + 1) * 0.6
-        if src.likes_count:
-            score += math.log10(src.likes_count + 1) * 0.25
-        if src.engagement_rate:
-            score += min(src.engagement_rate, 20) * 0.1
-        published = _parse_published(src.published_at)
-        if published is not None:
-            age_days = max(0, (now - published).days)
-            if age_days <= 365:
-                score += 1.5
-            elif age_days <= 730:
-                score += 0.5
-        blob = f"{src.title} {src.snippet or ''}".lower()
-        if tokens and any(token in blob for token in tokens):
-            score += 1.5
-        label_phrase = " ".join(label.lower().split())
-        if label_phrase and label_phrase in blob:
-            score += 4
-        ranked.append(src.model_copy(update={"rank_score": round(score, 4)}))
-    ranked.sort(key=lambda item: item.rank_score, reverse=True)
-    return ranked
 
 
 def parse_social_reach(
@@ -493,9 +356,13 @@ def parse_oriane_video_results(
         url = content_permalink(platform, platform_id, handle=handle)
         duration_sec, transcript_excerpt = _media_fields(row)
         comment_sentiment = _comment_sentiment(row)
-        score = score_text(f"{title} {caption or ''}")
-        if comment_sentiment is not None:
-            score += comment_sentiment * 2
+        comments = _popular_comments(row.get("popularComments"))
+        score = video_score(
+            caption or (title if title_field else None),
+            transcript_excerpt,
+            comments,
+            comment_sentiment,
+        )
         thumbnail_url = _http_thumbnail_url(
             row.get("thumbnailMediaUrl") or row.get("thumbnail_url")
         )
@@ -527,7 +394,7 @@ def parse_oriane_video_results(
                 engagement_rate=_as_float(row.get("engagementRatePerViews")),
                 comment_sentiment=comment_sentiment,
                 transcript_excerpt=transcript_excerpt,
-                popular_comments=_popular_comments(row.get("popularComments")),
+                popular_comments=comments,
                 language=str(row.get("captionLanguage") or "").strip() or None,
             )
         )
@@ -541,6 +408,7 @@ def build_summary(
     tavily_general: dict | None,
     tavily_video: dict | None,
     sources: list[ReviewSource],
+    ai_summary: dict[str, Any] | None = None,
 ) -> ReviewSummary:
     answer = ""
     if tavily_general:
@@ -559,34 +427,25 @@ def build_summary(
             text_source_count=0,
             video_source_count=0,
         )
-    snippets = [source_evidence(s) for s in sources if s.snippet or s.transcript_excerpt]
-    sentiment = _sentiment_from_text(f"{answer} {' '.join(snippets)}")
-    themes = _themes([answer, *snippets])
-    pros = [f"Positive signals around {themes[0]}"] if sentiment != "negative" else []
-    cons = [f"Negative signals around {themes[-1]}"] if sentiment != "positive" else []
-    if not pros and snippets:
-        pros = ["Some sources highlight satisfactory aspects"]
-    if not cons and sentiment == "mixed":
-        cons = ["Mixed feedback across sources"]
-
     text_count = sum(1 for s in sources if s.kind == "text")
     video_count = sum(1 for s in sources if s.kind == "video")
     headline = answer.strip() or f"Feedback summary for {label} ({category})"
-    top_positive = _quotes_from_sources(sources, positive=True)
-    top_negative = _quotes_from_sources(sources, positive=False)
+    top_positive, top_negative = review_quotes(sources)
+    themes = [] if ai_summary and "themes" in ai_summary else review_keywords(sources, answer)
 
-    return ReviewSummary(
+    base = ReviewSummary(
         overall_review=headline[:600],
         headline=headline[:500],
-        overall_sentiment=sentiment,
+        overall_sentiment=overall_sentiment(sources, answer),
         themes=themes,
-        pros=pros[:4],
-        cons=cons[:4],
+        pros=[],
+        cons=[],
         top_positive=top_positive,
         top_negative=top_negative,
         text_source_count=text_count,
         video_source_count=video_count,
     )
+    return apply_ai_summary(base, ai_summary) if ai_summary else base
 
 
 def parse_tavily_results(data: dict, *, tag: str) -> list[ReviewSource]:
@@ -597,7 +456,7 @@ def parse_tavily_results(data: dict, *, tag: str) -> list[ReviewSource]:
         url = str(row.get("url") or "")
         snippet = (row.get("content") or row.get("snippet") or "")[:400] or None
         title = str(row.get("title") or "Source")
-        score = score_text(f"{title} {snippet or ''}")
+        score = score_text(snippet or title)
         published = row.get("published_date")
         out.append(
             ReviewSource(
@@ -616,67 +475,17 @@ def parse_tavily_results(data: dict, *, tag: str) -> list[ReviewSource]:
     return out
 
 
-def build_combined_results(
-    sources: list[ReviewSource],
-    oriane_items: list[ContentItem] | None,
-) -> list[CombinedResultRow]:
-    """Single table-ready list: Tavily review hits + Oriane metadata rows."""
-    rows: list[CombinedResultRow] = []
-    for src in sources:
-        rows.append(
-            CombinedResultRow(
-                provider=src.provider,
-                kind=src.kind,
-                title=src.title,
-                detail=src.snippet,
-                url=src.url,
-                tags=src.hashtags,
-                sentiment_score=src.sentiment_score,
-                thumbnail_url=src.thumbnail_url,
-                published_at=src.published_at,
-                relevance_score=src.relevance_score,
-                favicon_url=src.favicon_url,
-                image_url=src.image_url,
-                platform=src.platform,
-                author_name=src.author_name,
-                author_handle=src.author_handle,
-                author_verified=src.author_verified,
-                views_count=src.views_count,
-                likes_count=src.likes_count,
-                comments_count=src.comments_count,
-                duration_sec=src.duration_sec,
-                popular_comments=src.popular_comments,
-                rank_score=src.rank_score,
-            )
-        )
-    for item in oriane_items or []:
-        rows.append(
-            CombinedResultRow(
-                provider="oriane",
-                kind="metadata",
-                title=item.title,
-                detail=item.subtitle,
-                url=item.url,
-                tags=item.tags,
-            )
-        )
-    return rows
-
-
 def apply_ai_summary(base: ReviewSummary, ai: dict[str, Any]) -> ReviewSummary:
     """Merge Nebius synthesis into extractive summary (keeps quotes & counts)."""
     headline = str(ai.get("overall_review") or base.headline)[:500]
-    themes = ai.get("themes") or base.themes
-    pros = ai.get("pros") or base.pros
-    cons = ai.get("cons") or base.cons
     return base.model_copy(
         update={
             "overall_review": str(ai["overall_review"]),
             "headline": headline,
             "overall_sentiment": str(ai.get("overall_sentiment") or base.overall_sentiment),
-            "themes": themes,
-            "pros": pros,
-            "cons": cons,
+            "themes": ai.get("themes", base.themes),
+            "pros": ai.get("pros", base.pros),
+            "cons": ai.get("cons", base.cons),
             "ai_generated": True,
         }
     )

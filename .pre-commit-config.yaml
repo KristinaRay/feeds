@@ -14,6 +14,8 @@ repos:
       - id: detect-private-key
       - id: check-added-large-files
         args: [--maxkb=512]
+        # README demo asset (~10 MB); everything else stays under 512 KB.
+        exclude: ^assets/proofly-showcase\.mp4$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.7

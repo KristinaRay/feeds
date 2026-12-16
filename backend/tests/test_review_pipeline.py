@@ -13,7 +13,7 @@ from app.clients.nebius import (
     parse_vision_label,
     summarize_reviews,
 )
-from app.clients.oriane import build_contents_search_body, content_permalink
+from app.clients.oriane import build_contents_search_body, content_permalink, fetch_content
 from app.clients.tavily import build_search_payload, classify_url
 from app.config import Settings
 from app.pipeline.query_resolver import classification_text, label_from_url, resolve_query
@@ -220,6 +220,13 @@ def test_parse_vision_label():
     assert parse_vision_label("Orbit Lamp", category="product") == "Orbit Lamp"
     assert parse_vision_label("", category="product") is None
     assert parse_vision_label("unknown", category="product") is None
+    assert (
+        parse_vision_label(
+            '{"name":"Harbor Inn","details":"A blue rectangular',
+            category="product",
+        )
+        is None
+    )
 
 
 def test_answer_question_extractive():
@@ -304,6 +311,74 @@ def test_oriane_content_permalink():
         content_permalink("tiktok", "999", handle="@creator")
         == "https://www.tiktok.com/@creator/video/999"
     )
+
+
+class _FakeOrianeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _RecordingOrianeClient:
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+        self.calls: list[tuple[str, str, dict]] = []
+
+    async def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append(("GET", url, {"params": params or {}}))
+        return _FakeOrianeResponse(self.payload)
+
+    async def post(self, url, params=None, json=None, headers=None, timeout=None):
+        self.calls.append(("POST", url, {"params": params or {}, "json": json or {}}))
+        return _FakeOrianeResponse(self.payload)
+
+
+@pytest.mark.asyncio
+async def test_fetch_content_posts_to_contents_search():
+    client = _RecordingOrianeClient(
+        {
+            "data": {
+                "results": [
+                    {
+                        "id": "cnt_meta",
+                        "platform": "youtube",
+                        "platformId": "abc123xyz",
+                        "profileHandle": "reviewer",
+                        "title": "Harbor Hotel walkthrough",
+                        "caption": "Quiet rooms near the pier",
+                        "thumbnailMediaUrl": "https://cdn.example.com/harbor.webp",
+                        "hashtags": ["hotel", "review"],
+                    }
+                ]
+            }
+        }
+    )
+    settings = Settings(
+        oriane_api_base_url="https://connect.oriane.xyz",
+        oriane_api_key="test-key",
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+    )
+    items = await fetch_content(settings, client, topic="Harbor Hotel", limit=3)
+    assert client.calls
+    method, url, extra = client.calls[0]
+    assert method == "POST"
+    assert url.endswith("/rest/contents/search")
+    assert "/content/search" not in url.replace("/rest/contents/search", "")
+    assert extra["params"]["limit"] == 3
+    assert len(items) == 1
+    assert items[0].id == "cnt_meta"
+    assert items[0].title == "Harbor Hotel walkthrough"
+    assert items[0].subtitle == "Quiet rooms near the pier"
+    assert items[0].image_url == "https://cdn.example.com/harbor.webp"
+    assert items[0].url == "https://www.youtube.com/watch?v=abc123xyz"
+    assert items[0].source == "oriane"
+    assert "hotel" in items[0].tags
 
 
 def test_build_contents_search_body_adds_review_variant():
@@ -436,10 +511,11 @@ def test_build_combined_results_table():
     )
     sources.extend(oriane_video)
     rows = build_combined_results(sources, oriane)
-    assert len(rows) == 3
-    assert rows[0].provider == "tavily"
+    assert len(rows) == 2
+    assert rows[0].provider == "tavily" and rows[0].kind == "text"
     assert rows[1].provider == "oriane" and rows[1].kind == "video"
-    assert rows[2].provider == "oriane" and rows[2].kind == "metadata"
+    assert all(row.kind in {"text", "video"} for row in rows)
+    assert all(row.kind != "metadata" for row in rows)
 
 
 def test_tiktok_cover_from_html_decodes_escaped_cover_url():
@@ -663,7 +739,7 @@ async def test_explicit_category_skips_classification(
 
 
 @pytest.mark.asyncio
-async def test_describe_image_keeps_default_thinking_behavior():
+async def test_describe_image_disables_thinking_so_content_is_returned():
     client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
     label = await describe_image(
         _research_settings(),
@@ -673,8 +749,77 @@ async def test_describe_image_keeps_default_thinking_behavior():
     )
     assert label
     payload = client.payloads[0]
-    assert "reasoning_effort" not in payload
-    assert "chat_template_kwargs" not in payload
+    assert payload["reasoning_effort"] == "none"
+    assert payload["chat_template_kwargs"] == {"thinking": False}
+
+
+def _vision_image_url(payload: dict) -> str:
+    content = payload["messages"][0]["content"]
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            return str(part["image_url"]["url"])
+    raise AssertionError("vision payload missing image_url")
+
+
+@pytest.mark.asyncio
+async def test_describe_image_declares_png_mime_type():
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"png-bytes").decode()
+    client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
+    await describe_image(
+        _research_settings(),
+        client,
+        image_base64=png_b64,
+        category="product",
+    )
+    url = _vision_image_url(client.payloads[0])
+    assert url.startswith("data:image/png;base64,")
+    assert url.endswith(png_b64)
+
+
+@pytest.mark.asyncio
+async def test_describe_image_declares_jpeg_mime_type():
+    jpeg_b64 = base64.b64encode(b"\xff\xd8\xff" + b"jpeg-bytes").decode()
+    client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
+    await describe_image(
+        _research_settings(),
+        client,
+        image_base64=jpeg_b64,
+        category="product",
+    )
+    url = _vision_image_url(client.payloads[0])
+    assert url.startswith("data:image/jpeg;base64,")
+    assert url.endswith(jpeg_b64)
+
+
+@pytest.mark.asyncio
+async def test_describe_image_declares_webp_mime_type():
+    webp_b64 = base64.b64encode(b"RIFF" + b"\x00\x00\x00\x00" + b"WEBP" + b"webp-bytes").decode()
+    client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
+    await describe_image(
+        _research_settings(),
+        client,
+        image_base64=webp_b64,
+        category="product",
+    )
+    url = _vision_image_url(client.payloads[0])
+    assert url.startswith("data:image/webp;base64,")
+    assert url.endswith(webp_b64)
+
+
+@pytest.mark.asyncio
+async def test_describe_image_strips_existing_data_url_prefix():
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"png-bytes").decode()
+    client = _RecordingNebiusClient('{"name": "Orbit Lamp", "details": "desk lamp"}')
+    await describe_image(
+        _research_settings(),
+        client,
+        image_base64=f"data:image/jpeg;base64,{png_b64}",
+        category="product",
+    )
+    url = _vision_image_url(client.payloads[0])
+    assert url.startswith("data:image/png;base64,")
+    assert url.endswith(png_b64)
+    assert "data:image/jpeg;base64,data:" not in url
 
 
 def test_parse_review_summary_json():

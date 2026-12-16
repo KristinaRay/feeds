@@ -1,0 +1,97 @@
+x-app-build: &app-build
+  context: .
+  args:
+    VERSION_TAG: ${VERSION_TAG:-unknown}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-proofly}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-proofly}
+      POSTGRES_DB: ${POSTGRES_DB:-proofly}
+    volumes:
+      - proofly_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-proofly} -d ${POSTGRES_DB:-proofly}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build: *app-build
+    working_dir: /app/backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-proofly}:${POSTGRES_PASSWORD:-proofly}@db:5432/${POSTGRES_DB:-proofly}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_started
+        required: false
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  ui:
+    build: *app-build
+    command:
+      [
+        "streamlit",
+        "run",
+        "frontend/streamlit_app.py",
+        "--server.address",
+        "0.0.0.0",
+        "--server.port",
+        "8501",
+      ]
+    environment:
+      PROOFLY_API_URL: http://api:8000
+      PROOFLY_HISTORY_PATH: /data/search_history.json
+    volumes:
+      - proofly_history:/data
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - api
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - proofly_grafana:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  proofly_pg:
+  proofly_history:
+  proofly_grafana:

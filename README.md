@@ -6,12 +6,20 @@
 
 Before booking, buying, or attending, people skim scattered reviews and video takes. Proofly aggregates cross-format feedback in one request—from a hotel name, a pasted page, or a photo of a bank card (with an optional hint).
 
+<video src="assets/proofly-showcase.mp4" width="960" controls></video>
+
 ## How a search runs
 
 1. **Resolve the query.** Text is used as entered. A URL becomes a label from the page slug. An image is identified by the Nebius vision model when `NEBIUS_API_KEY` is set; otherwise the optional hint is used.
 2. **Classify the search.** Nebius labels the query automatically. A query that fits several categories, such as a short shared name, stays unlabeled and is searched as entered. News searches use Tavily’s news topic.
 3. **Fetch in parallel.** Tavily runs a general search and a video-biased search. Oriane adds content metadata and social videos. Place categories (hotel, restaurant, destination, bank, event) also look up Google Places.
-4. **Rank and summarize.** Sources are ordered by relevance, views, engagement, recency, and whether the title or caption mentions the searched name. Nebius writes the overall review and, when asked, a grounded answer. If that model is unavailable, the summary stays extractive and the question is answered from the closest matching snippet.
+4. **Rank and summarize.** Ranking uses relevance, engagement, recency and name matches. Dates without a timezone are treated as UTC. Nebius generates the summary and optional answer in parallel, skipping both when there is no evidence. If generation fails, Proofly uses an extractive summary and answers only when a passage matches the question. Otherwise `question_answer` is null.
+
+### Local review analysis
+
+VADER scores review snippets and video text locally. Video scores also use Oriane's comment polarity when available, otherwise the mean score of sampled comments. New `sentiment_score` values range from −1 to +1; scores ≥ 0.05 are positive and ≤ −0.05 negative. Quotes are scored on the displayed excerpt itself.
+
+Without a model summary, each source gets one vote. Ties and no directional votes are `mixed`; no evidence is `neutral`. YAKE extracts up to five keyword phrases from the review text, not engagement metadata. Keywords are not treated as pros or cons. Both tools are configured for English and require no additional API keys or model downloads.
 
 ## Architecture
 
@@ -32,15 +40,38 @@ flowchart LR
   S --> ST
 ```
 
-Tavily HTTP is used from the backend; `TAVILY_MCP_URL` matches the Cursor MCP endpoint for the same vendor. When Tavily is unset or both searches fail, the review flow returns an empty source list and marks the result degraded. The legacy feed flow still uses fixtures when Oriane is unavailable.
+The backend calls Tavily over HTTP. If a provider fails, successful branches still contribute sources. `degraded_sources` identifies fallbacks, including a single failed Tavily search or a retry with Oriane's basic projection. Only the legacy feed substitutes fixture content.
+
+Langfuse initializes in the background and batches trace exports until shutdown. Cold requests can run without tracing. Offline experiments recompute the current rubric for each case and compare actual scores with independent expectations.
+
+## Docker Compose
+
+Requires Docker. API keys stay in `.env` and are not copied into images.
+
+```bash
+cp .env.example .env
+VERSION_TAG=$(git rev-parse --short=12 HEAD) docker compose up --build
+```
+
+Omit `VERSION_TAG=...` to bake `unknown`, or set it in `.env`. The value is passed as a build arg and becomes `ENV VERSION_TAG` in the image (used for offline rubric metadata). A `VERSION_TAG` in `.env` still overrides at runtime via `env_file`.
+
+- UI: `http://127.0.0.1:8501`
+- API: `http://127.0.0.1:8000`
+- Prometheus: `http://127.0.0.1:9090`
+- Grafana: `http://127.0.0.1:3000` (default `admin` / `admin`)
+
+Compose starts PostgreSQL and sets `DATABASE_URL` for the API. The API applies versioned migrations on connection. If the database is unavailable, `/health` reports `"database": "unavailable"` while `"status"` stays `ok`. Later health checks and history operations retry with backoff from 1 to 30 seconds. Without `DATABASE_URL`, history is disabled and history endpoints return 503.
+
+Streamlit keeps up to 15 unconfirmed saves in a local JSON file, backed by the `proofly_history` volume in Compose. It merges these with remote history by `run_id`, so a delayed database commit does not create a duplicate. Local entries are not automatically uploaded.
+
+Responses include `X-Request-ID`. Grafana loads the **Proofly API** dashboard from Prometheus.
 
 ## Quick start
 
 Requires Python 3.11 or newer.
 
 ```bash
-cd /Users/kristina/feeds
-python -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env   # add Tavily, Nebius, Oriane, Langfuse and Google Maps keys for live results
 
@@ -60,7 +91,7 @@ streamlit run frontend/streamlit_app.py
 
 ## Streamlit
 
-Search lives in the left sidebar: text, image, or URL, plus an optional question. The home canvas offers three sample searches. Recent searches are stored locally (up to 15) and can be restored.
+Search lives in the left sidebar: Text, Photo, or Link, plus an optional question. The home canvas offers three sample searches. The sidebar fetches recent search metadata once per rerun and loads results on demand. Feedback is confirmed only when the API returns `recorded: true`.
 
 Results use a trust-first layout:
 
@@ -74,9 +105,15 @@ Results use a trust-first layout:
 
 ## Response fields
 
-`POST /api/v1/flows/review-summary` returns `query_label`, the inferred `category` (empty when several categories fit), `summary`, `sources`, `video_results`, `combined_results`, `presentation`, optional `place`, optional `social_reach`, optional `question_answer`, `degraded`, `degraded_sources`, and `latency_ms`.
+`POST /api/v1/flows/review-summary` returns `query_label`, the inferred `category` (empty when several categories fit), `summary`, `sources`, `video_results`, `combined_results`, `presentation`, optional `place`, optional `social_reach`, optional `question_answer`, `degraded`, `degraded_sources`, `latency_ms`, and optional `langfuse_trace_id` / `langfuse_trace_url`.
 
 Each source can include published date, relevance, favicon, image, platform, creator, verification, views, likes, comments, duration, hashtags, engagement, comment sentiment, a short transcript excerpt, and up to two popular comments.
+
+New responses have a stable `run_id` and a `history_saved` flag. The API waits at most two seconds for persistence within the review deadline. A late or failed save returns the completed review with `history_saved: false`. A review that exceeds the deadline before completion returns HTTP 504.
+
+- `POST /api/v1/flows/review-summary?compact=true` returns canonical `sources` without the derived `video_results`, `combined_results` and `links` arrays.
+- `GET /api/v1/history/?include_result=false` lists metadata only, newest first (default 15, maximum 50).
+- `GET /api/v1/history/{run_id}?compact=true` restores one compact result. Omit these flags for the original full responses.
 
 ## Configuration
 
@@ -89,21 +126,27 @@ Each source can include published date, relevance, favicon, image, platform, cre
 | `NEBIUS_API_KEY`, `NEBIUS_BASE_URL`, `NEBIUS_VISION_MODEL`, `NEBIUS_RESEARCH_MODEL` | Image recognition, category labeling, review rollup, and grounded question answering. Research calls fall back to the vision model when `NEBIUS_RESEARCH_MODEL` is empty |
 | `GOOGLE_MAPS_API_KEY` | Places lookup, static map, and embed for place categories; a plain Maps link is returned without a key |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST`, `LANGFUSE_PROJECT` | Optional pipeline tracing; the project name tags traces and is checked at startup |
+| `LANGFUSE_PROJECT_ID` | Optional Langfuse project id. When set, review responses include a trace URL |
+| `LANGFUSE_ENVIRONMENT`, `LANGFUSE_RELEASE` | Trace environment (default `development`) and release (default `0.1.0`) |
+| `LANGFUSE_PROMPT_SYNC` | Upload the code prompts to Langfuse on API startup (default `true`). Set `false` on extra replicas |
+| `NEBIUS_INPUT_USD_PER_MILLION`, `NEBIUS_OUTPUT_USD_PER_MILLION` | Optional token prices. Cost is sent only when both are set |
+| `VERSION_TAG` | Optional version for offline rubric dataset runs. Compose/Docker bake it via build arg (`unknown` if unset); local runs fall back to `git rev-parse` |
 | `PROOFLY_API_URL` | Streamlit → backend base URL (default `http://127.0.0.1:8000`) |
+| `REVIEW_TIMEOUT_SEC` | Review deadline (default 50, maximum 55 seconds; Streamlit waits 60 seconds) |
+| `PROOFLY_HISTORY_PATH` | UI fallback file in an existing writable directory (default `frontend/.search_history.json`) |
+| `DATABASE_URL` | Optional search-history database. Compose uses PostgreSQL. Unset keeps local JSON history |
 
 ## Tests
 
-```bash
-pytest
-```
-
-From the backend directory:
+From the project root, with Python 3.11+ and a virtual environment:
 
 ```bash
-cd backend && pytest
+make install       # install runtime and dev dependencies, including YAKE and VADER
+make check         # Ruff, mypy and pytest, including Streamlit
+make check-backend # the same checks from backend/
 ```
 
-Tests isolate upstream keys and do not call live APIs. `make check` runs ruff, mypy, and pytest.
+The Make targets prefer `.venv`. For a backend-only environment, run `python -m pip install -e ".[dev]"` inside `backend/`, then `python -m ruff check .`, `python -m mypy` and `python -m pytest`. Streamlit integration tests skip when Streamlit is absent. Tests isolate upstream keys and do not call live APIs.
 
 ## Pre-commit
 

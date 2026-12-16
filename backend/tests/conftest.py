@@ -41,6 +41,7 @@ def _isolate_upstream_keys(monkeypatch: pytest.MonkeyPatch) -> Generator[None, N
         "ORIANE_API_BASE_URL",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
+        "DATABASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.setenv(key, "")
