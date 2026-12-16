@@ -1,12 +1,12 @@
 # Proofly
 
+https://github.com/user-attachments/assets/6c56dab7-c1bf-4ffd-ad20-9ce4a6e28f20
+
 **Proofly** turns **text, image, or link** input into **review intelligence** for **products, events, banks, hotels, restaurants, apps, movies, books, courses, destinations, and news / facts**. It recognizes uploaded images with **Nebius** vision models, classifies each search automatically, searches **text and video** signals with **Tavily**, collects **Instagram, TikTok, and YouTube** videos through **Oriane**, answers a **specific user question** with a Nebius research model, and renders the result in **Streamlit**. The backend is **FastAPI** + **asyncio**, with **Prometheus**, structured logs, upstream fallbacks, and optional **Langfuse** tracing.
 
 ## Why people would use it
 
 Before booking, buying, or attending, people skim scattered reviews and video takes. Proofly aggregates cross-format feedback in one request—from a hotel name, a pasted page, or a photo of a bank card (with an optional hint).
-
-<video src="assets/proofly-showcase.mp4" width="960" controls></video>
 
 ## How a search runs
 
